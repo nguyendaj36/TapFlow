@@ -1,0 +1,6 @@
+{
+  "name": "TapFlow",
+  "description": "Ứng dụng hỗ trợ tự động chạm, vuốt và nhấn phím điều hướng trên màn hình theo kịch bản tùy chỉnh.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

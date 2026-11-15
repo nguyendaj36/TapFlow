@@ -1,0 +1,23 @@
+<resources>
+    <string name="app_name">TapFlow</string>
+    <string name="accessibility_service_label">TapFlow - Tự động chạm &amp; phím</string>
+    <string name="accessibility_service_summary">Cho phép tự động chạm, vuốt và nhấn phím điều hướng theo kịch bản của bạn</string>
+    <string name="accessibility_service_description">TapFlow sử dụng Dịch vụ Trợ năng chỉ để thực hiện các thao tác chạm, vuốt và nhấn phím điều hướng (Back, Home, Đa nhiệm) tại vị trí và thời điểm bạn thiết lập. Ứng dụng không đọc hay thu thập nội dung màn hình của bạn.</string>
+
+    <string name="nav_dashboard">Điều khiển</string>
+    <string name="nav_scripts">Kịch bản</string>
+    <string name="nav_sandbox">Thử nghiệm</string>
+
+    <string name="status_connected">Đã kết nối Trợ năng</string>
+    <string name="status_disconnected">Chưa bật Dịch vụ Trợ năng</string>
+    <string name="btn_enable_accessibility">Mở cài đặt Trợ năng</string>
+    <string name="btn_show_overlay">Bật thanh nổi</string>
+    <string name="btn_hide_overlay">Ẩn thanh nổi</string>
+    <string name="btn_start">Bắt đầu</string>
+    <string name="btn_stop">Dừng lại</string>
+    <string name="btn_create_script">Tạo kịch bản mới</string>
+    <string name="btn_save">Lưu thay đổi</string>
+    <string name="btn_load_overlay">Nạp lên thanh nổi</string>
+    <string name="empty_scripts_title">Chưa có kịch bản nào</string>
+    <string name="empty_scripts_desc">Tạo kịch bản chạm đơn, chuỗi đa điểm, vuốt hoặc tự động ấn phím hệ thống để bắt đầu.</string>
+</resources>
