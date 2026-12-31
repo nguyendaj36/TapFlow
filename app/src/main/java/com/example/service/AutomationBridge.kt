@@ -1,11 +1,12 @@
 package com.example.service
 
+import com.example.data.ActionType
 import com.example.data.AppLanguage
 import com.example.data.AutomationProfileEntity
 import com.example.data.AutomationProfileWithSteps
 import com.example.data.AutomationStepEntity
 import com.example.data.ProfileMode
-import com.example.data.ActionType
+import com.example.data.RepeatMode
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -20,6 +21,9 @@ sealed interface ServiceCommand {
     data object StopExecution : ServiceCommand
     data object ToggleExecution : ServiceCommand
     data object RefreshOverlayMarkers : ServiceCommand
+    data object StartRecording : ServiceCommand
+    data object StopRecording : ServiceCommand
+    data object ToggleRecording : ServiceCommand
 }
 
 object AutomationBridge {
@@ -31,6 +35,15 @@ object AutomationBridge {
 
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+    private val _isRecording = MutableStateFlow(false)
+    val isRecording: StateFlow<Boolean> = _isRecording.asStateFlow()
+
+    private val _recordedStepCount = MutableStateFlow(0)
+    val recordedStepCount: StateFlow<Int> = _recordedStepCount.asStateFlow()
+
+    private val _recordingElapsedMs = MutableStateFlow(0L)
+    val recordingElapsedMs: StateFlow<Long> = _recordingElapsedMs.asStateFlow()
 
     private val _activeProfile = MutableStateFlow<AutomationProfileWithSteps?>(null)
     val activeProfile: StateFlow<AutomationProfileWithSteps?> = _activeProfile.asStateFlow()
@@ -54,6 +67,9 @@ object AutomationBridge {
         _isServiceConnected.value = connected
         if (!connected) {
             _isRunning.value = false
+            _isRecording.value = false
+            _recordedStepCount.value = 0
+            _recordingElapsedMs.value = 0L
             _isOverlayVisible.value = false
             _activeStepIndex.value = -1
         }
@@ -70,6 +86,22 @@ object AutomationBridge {
         }
     }
 
+    fun setRecording(recording: Boolean, stepCount: Int = 0) {
+        _isRecording.value = recording
+        _recordedStepCount.value = stepCount
+        if (!recording) {
+            _recordingElapsedMs.value = 0L
+        }
+    }
+
+    fun setRecordedStepCount(count: Int) {
+        _recordedStepCount.value = count
+    }
+
+    fun setRecordingElapsedMs(elapsedMs: Long) {
+        _recordingElapsedMs.value = elapsedMs.coerceAtLeast(0L)
+    }
+
     fun setHapticEnabled(enabled: Boolean) {
         _hapticEnabled.value = enabled
     }
@@ -83,6 +115,21 @@ object AutomationBridge {
         if (refreshOverlay && _isOverlayVisible.value) {
             _commands.tryEmit(ServiceCommand.RefreshOverlayMarkers)
         }
+    }
+
+    fun updateActiveProfileConfig(
+        repeatMode: RepeatMode? = null,
+        repeatCount: Int? = null,
+        durationSeconds: Int? = null,
+    ) {
+        val current = _activeProfile.value ?: return
+        val updatedProfile = current.profile.copy(
+            repeatMode = repeatMode ?: current.profile.repeatMode,
+            repeatCount = repeatCount ?: current.profile.repeatCount,
+            durationSeconds = durationSeconds ?: current.profile.durationSeconds,
+            updatedAt = System.currentTimeMillis(),
+        )
+        _activeProfile.value = current.copy(profile = updatedProfile)
     }
 
     fun ensureDefaultProfileIfEmpty(centerX: Float, centerY: Float): AutomationProfileWithSteps {

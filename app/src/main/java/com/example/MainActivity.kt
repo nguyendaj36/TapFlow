@@ -40,7 +40,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -70,6 +73,7 @@ import com.example.ui.screens.ScriptEditorScreen
 import com.example.ui.screens.ScriptsScreen
 import com.example.ui.stringsFor
 import com.example.ui.theme.TapFlowTheme
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -171,8 +175,20 @@ private fun TapFlowAppShell(
     }
 
     val snackbarHostState = remember { SnackbarHostState() }
+    val coroutineScope = rememberCoroutineScope()
+    var snackbarIsError by remember { mutableStateOf(true) }
+
+    fun showSnackbarMessage(message: String, isError: Boolean) {
+        snackbarIsError = isError
+        coroutineScope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(message)
+        }
+    }
+
     LaunchedEffect(Unit) {
         AutomationBridge.warningEvents.collect { msg ->
+            snackbarIsError = true
             snackbarHostState.showSnackbar(msg)
         }
     }
@@ -188,8 +204,16 @@ private fun TapFlowAppShell(
                 SnackbarHost(hostState = snackbarHostState) { data ->
                     Snackbar(
                         snackbarData = data,
-                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        containerColor = if (snackbarIsError) {
+                            MaterialTheme.colorScheme.errorContainer
+                        } else {
+                            MaterialTheme.colorScheme.primaryContainer
+                        },
+                        contentColor = if (snackbarIsError) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        },
                     )
                 }
             },
@@ -252,9 +276,8 @@ private fun TapFlowAppShell(
             ) {
                 if (useRail && isTopLevelDestination) {
                     NavigationRail(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .windowInsetsPadding(WindowInsets.navigationBars),
+                        modifier = Modifier.fillMaxHeight(),
+                        windowInsets = WindowInsets(0, 0, 0, 0),
                         containerColor = MaterialTheme.colorScheme.surface,
                     ) {
                         topLevelItems.forEach { item ->
@@ -333,6 +356,24 @@ private fun TapFlowAppShell(
                                 onLoadToOverlay = { viewModel.loadProfileToOverlay(it) },
                                 onDuplicateProfile = { viewModel.duplicateProfile(it) },
                                 onDeleteProfile = { viewModel.deleteProfile(it) },
+                                onImportFromUri = { uri, onResult ->
+                                    viewModel.importScriptFromUri(uri, onResult)
+                                },
+                                onWriteJsonToUri = { uri, content, onComplete ->
+                                    viewModel.writeJsonToUri(uri, content, onComplete)
+                                },
+                                onBuildTemplateJson = {
+                                    viewModel.buildTemplateJson(screenW, screenH)
+                                },
+                                onExportProfileJson = { item ->
+                                    viewModel.exportProfileJson(item)
+                                },
+                                onSuggestedFileName = { rawName ->
+                                    viewModel.suggestedExportFileName(rawName)
+                                },
+                                onShowMessage = { msg, isError ->
+                                    showSnackbarMessage(msg, isError)
+                                },
                             )
                         }
 
@@ -351,12 +392,7 @@ private fun TapFlowAppShell(
                                     viewModel.saveProfile(profile, steps)
                                 },
                                 onLoadToOverlay = { profile, steps ->
-                                    viewModel.saveProfile(profile, steps) { savedId ->
-                                        val updated = uiState.profiles.firstOrNull { it.profile.id == savedId }
-                                        if (updated != null) {
-                                            viewModel.loadProfileToOverlay(updated)
-                                        }
-                                    }
+                                    viewModel.saveAndLoadToOverlay(profile, steps)
                                 },
                             )
                         }

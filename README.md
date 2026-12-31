@@ -2,7 +2,7 @@
 
 Ứng dụng Android hỗ trợ tự động **chạm (Tap)**, **nhấn giữ (Long Press)**, **vuốt (Swipe)** và **nhấn các phím điều hướng hệ thống** (Back, Home, Recents, Notifications) trên màn hình theo kịch bản tùy chỉnh.
 
-- **Phiên bản:** `1.0`
+- **Phiên bản:** `1.1`
 - **Tác giả:** `admindaj`
 - **Nền tảng:** Android (`minSdk 24` – `targetSdk 36`)
 
@@ -13,9 +13,11 @@
 - **Chế độ tự động linh hoạt**
   - **Một điểm (Single Point):** Lặp lại thao tác chạm tại một vị trí cố định.
   - **Đa điểm / Kịch bản (Multi Sequence):** Chuỗi nhiều bước kết hợp chạm, nhấn giữ, vuốt và phím hệ thống với thời gian trễ tùy chỉnh từng bước.
-  - Hỗ trợ 3 chế độ lặp: **Vô hạn**, **Theo số lần**, hoặc **Theo thời lượng (giây)**.
+  - **Mô phỏng hành động (Action Simulation):** Ghi lại toàn bộ thao tác thật của người dùng trong cùng 1 lần ghi (chạm, nhấn giữ, vuốt theo quỹ đạo tự do, thao tác đa ngón / phóng to thu nhỏ 2 ngón, phím Back/Home/Đa nhiệm cùng thời gian nghỉ chính xác) rồi phát lặp lại.
+  - Hỗ trợ 3 chế độ lặp: **Vô hạn**, **Theo số lần**, hoặc **Theo thời lượng (giây)** (chỉnh được cả trong app lẫn trực tiếp trên thanh nổi `⏱`).
 - **Thanh điều khiển nổi (Floating Overlay)**
   - Hoạt động trực tiếp thông qua `TYPE_ACCESSIBILITY_OVERLAY` của Android Accessibility Service (không yêu cầu quyền root).
+  - Nút **Ghi hành động (`●` / `■`)** ngay trên thanh nổi kèm phím tắt hệ thống (`◀ Back`, `⌂ Home`, `▢ Đa nhiệm`) khi đang ghi.
   - Hỗ trợ kéo thả vị trí điểm chạm, chỉnh sửa nhanh thông số bước, chạy/tạm dừng trực tiếp trên bất kỳ ứng dụng nào.
   - Nút **Thu gọn / Mở rộng** (`▴` / `▾`): Khi thu gọn sẽ ẩn các điểm chạm đã cài đặt để tránh chạm nhầm trong khi vẫn giữ nguyên trạng thái đang chạy/dừng.
   - Thông báo xác nhận ngay trên thanh nổi khi nhấn **Lưu**.
@@ -55,6 +57,7 @@ app/src/main/java/com/example/
 │   ├── AutomationRepository.kt      # Tầng trung gian quản lý dữ liệu kịch bản
 │   └── UserPreferencesStore.kt      # Lưu cài đặt ngôn ngữ, giao diện, rung
 ├── service/
+│   ├── ActionRecorderOverlay.kt     # Lớp phủ ghi chuỗi thao tác thật & chuyển tiếp cảm ứng
 │   ├── AutoTapAccessibilityService.kt # Thực thi cử chỉ chạm/vuốt/phím & kiểm tra va chạm
 │   ├── AutoTapOverlayManager.kt     # Quản lý thanh nổi, điểm chạm & cảnh báo overlay
 │   └── AutomationBridge.kt          # Kênh giao tiếp StateFlow/SharedFlow giữa UI & Service
@@ -119,4 +122,4 @@ Chạy Unit Test (Robolectric):
 
 ---
 
-Phiên bản `1.0` • Được tạo bởi **admindaj**
+Phiên bản `1.1` • Được tạo bởi **admindaj**

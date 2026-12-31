@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 import android.text.TextUtils
 import androidx.lifecycle.AndroidViewModel
@@ -15,12 +16,16 @@ import com.example.data.AutomationProfileWithSteps
 import com.example.data.AutomationRepository
 import com.example.data.AutomationStepEntity
 import com.example.data.ProfileMode
+import com.example.data.ScriptImportResult
+import com.example.data.ScriptJsonCodec
 import com.example.data.UserSettings
 import com.example.service.AutoTapAccessibilityService
 import com.example.service.AutomationBridge
 import com.example.service.ServiceCommand
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -177,6 +182,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun saveAndLoadToOverlay(
+        profile: AutomationProfileEntity,
+        steps: List<AutomationStepEntity>,
+    ) {
+        viewModelScope.launch {
+            val id = repository.saveProfile(profile, steps)
+            val fresh = repository.getProfileOnce(id)
+            val alreadyVisible = AutomationBridge.isOverlayVisible.value
+            AutomationBridge.setActiveProfile(fresh, refreshOverlay = alreadyVisible)
+            if (!alreadyVisible && AutomationBridge.isServiceConnected.value) {
+                AutomationBridge.sendCommand(ServiceCommand.ShowOverlay)
+            }
+        }
+    }
+
     fun duplicateProfile(profile: AutomationProfileWithSteps) {
         viewModelScope.launch {
             repository.duplicateProfile(profile)
@@ -185,8 +205,115 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteProfile(profileId: Long) {
         viewModelScope.launch {
+            val wasActive = AutomationBridge.activeProfile.value?.profile?.id == profileId
             repository.deleteProfile(profileId)
+            if (wasActive) {
+                val remaining = repository.allProfiles.first().firstOrNull()
+                if (remaining != null) {
+                    repository.setActiveProfileId(remaining.profile.id)
+                }
+                AutomationBridge.setActiveProfile(remaining, refreshOverlay = true)
+            }
         }
+    }
+
+    fun importScriptFromUri(
+        uri: Uri,
+        onResult: (ScriptImportResult) -> Unit,
+    ) {
+        val lang = uiState.value.settings.language
+        val isEn = lang == AppLanguage.EN
+        viewModelScope.launch {
+            val rawTextResult = withContext(Dispatchers.IO) {
+                try {
+                    val resolver = getApplication<Application>().contentResolver
+                    val bytes = resolver.openInputStream(uri)?.use { input ->
+                        val maxBytes = ScriptJsonCodec.MAX_IMPORT_BYTES + 1
+                        val out = java.io.ByteArrayOutputStream()
+                        val buffer = ByteArray(8192)
+                        var total = 0
+                        while (total < maxBytes) {
+                            val read = input.read(buffer, 0, minOf(buffer.size, maxBytes - total))
+                            if (read <= 0) break
+                            out.write(buffer, 0, read)
+                            total += read
+                        }
+                        out.toByteArray()
+                    } ?: return@withContext Result.failure<String>(
+                        IllegalStateException(
+                            if (isEn) "Could not open the selected file." else "Không thể mở tệp đã chọn."
+                        )
+                    )
+                    if (bytes.size > ScriptJsonCodec.MAX_IMPORT_BYTES) {
+                        return@withContext Result.failure<String>(
+                            IllegalArgumentException(
+                                if (isEn) "File is too large (maximum 2 MB)." else "Tệp quá lớn (tối đa 2 MB)."
+                            )
+                        )
+                    }
+                    Result.success(bytes.toString(Charsets.UTF_8))
+                } catch (e: Exception) {
+                    Result.failure<String>(e)
+                }
+            }
+
+            val rawJson = rawTextResult.getOrElse { err ->
+                val msg = err.message?.takeIf { it.isNotBlank() }
+                    ?: if (isEn) "Could not read the selected file." else "Không thể đọc tệp đã chọn."
+                onResult(ScriptImportResult.Error(msg))
+                return@launch
+            }
+
+            when (val parsed = ScriptJsonCodec.decodeAndValidate(rawJson, lang)) {
+                is ScriptImportResult.Error -> onResult(parsed)
+                is ScriptImportResult.Success -> {
+                    val savedId = repository.saveProfile(parsed.profile, parsed.steps)
+                    val fresh = repository.getProfileOnce(savedId)
+                    if (fresh != null) {
+                        AutomationBridge.setActiveProfile(fresh, refreshOverlay = true)
+                    }
+                    onResult(parsed)
+                }
+            }
+        }
+    }
+
+    fun writeJsonToUri(
+        uri: Uri,
+        jsonContent: String,
+        onComplete: (Boolean) -> Unit,
+    ) {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                try {
+                    val resolver = getApplication<Application>().contentResolver
+                    resolver.openOutputStream(uri, "wt")?.use { output ->
+                        output.write(jsonContent.toByteArray(Charsets.UTF_8))
+                        output.flush()
+                        true
+                    } ?: false
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            onComplete(ok)
+        }
+    }
+
+    fun buildTemplateJson(screenWidth: Float, screenHeight: Float): String {
+        return ScriptJsonCodec.buildTemplateJson(
+            language = uiState.value.settings.language,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+        )
+    }
+
+    fun exportProfileJson(item: AutomationProfileWithSteps): String {
+        return ScriptJsonCodec.encodeProfile(item)
+    }
+
+    fun suggestedExportFileName(rawName: String): String {
+        return ScriptJsonCodec.suggestedFileName(rawName)
     }
 
     fun launchQuickMode(mode: ProfileMode, screenWidth: Float, screenHeight: Float) {
@@ -197,10 +324,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 existing
             } else {
                 val isEn = uiState.value.settings.language == AppLanguage.EN
-                val label = if (mode == ProfileMode.SINGLE_POINT) {
-                    if (isEn) "Quick Single Tap" else "Chạm nhanh 1 điểm"
-                } else {
-                    if (isEn) "Multi-Point Preset" else "Chuỗi đa điểm mẫu"
+                val label = when (mode) {
+                    ProfileMode.SINGLE_POINT ->
+                        if (isEn) "Quick Single Tap" else "Chạm nhanh 1 điểm"
+                    ProfileMode.MULTI_SEQUENCE ->
+                        if (isEn) "Multi-Point Preset" else "Chuỗi đa điểm mẫu"
+                    ProfileMode.ACTION_SIMULATION ->
+                        if (isEn) "Action Simulation" else "Mô phỏng hành động"
                 }
                 val newId = repository.createQuickProfile(
                     name = label,
@@ -248,8 +378,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun loadProfileToOverlay(profile: AutomationProfileWithSteps) {
         viewModelScope.launch {
             repository.setActiveProfileId(profile.profile.id)
-            AutomationBridge.setActiveProfile(profile, refreshOverlay = true)
-            if (AutomationBridge.isServiceConnected.value) {
+            val alreadyVisible = AutomationBridge.isOverlayVisible.value
+            AutomationBridge.setActiveProfile(profile, refreshOverlay = alreadyVisible)
+            if (!alreadyVisible && AutomationBridge.isServiceConnected.value) {
                 AutomationBridge.sendCommand(ServiceCommand.ShowOverlay)
             }
         }
@@ -373,7 +504,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (step.actionType == ActionType.TAP || step.actionType == ActionType.LONG_PRESS) {
                             onSandboxHit(if (index % 2 == 0) "MAIN" else "A")
                         }
-                        delay(step.delayAfterMs.coerceIn(60L, 4000L))
+                        if (step.actionType.isCoordinateAction) {
+                            delay(step.holdDurationMs.coerceIn(20L, 60000L))
+                        }
+                        delay(step.delayAfterMs.coerceIn(30L, 60000L))
                     }
                 }
             } finally {

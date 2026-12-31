@@ -3,6 +3,8 @@ package com.example.service
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Context
+import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Path
 import android.graphics.RectF
 import android.os.Build
@@ -12,6 +14,7 @@ import android.os.VibratorManager
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import com.example.data.ActionType
+import com.example.data.AppLanguage
 import com.example.data.AutomationProfileWithSteps
 import com.example.data.AutomationRepository
 import com.example.data.AutomationStepEntity
@@ -26,7 +29,9 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
+import kotlin.math.hypot
 import kotlin.random.Random
 
 class AutoTapAccessibilityService : AccessibilityService() {
@@ -45,6 +50,12 @@ class AutoTapAccessibilityService : AccessibilityService() {
             windowManager = wm,
             repository = repository,
             scope = serviceScope,
+            dispatchGestureThrough = { gesture, durationMs ->
+                dispatchBuiltGesture(gesture, durationMs)
+            },
+            dispatchGlobalAction = { actionId ->
+                performGlobalAction(actionId)
+            },
         )
         AutomationBridge.setServiceConnected(true)
 
@@ -62,6 +73,21 @@ class AutoTapAccessibilityService : AccessibilityService() {
                         if (AutomationBridge.isRunning.value) stopAutomation() else startAutomation()
                     }
                     ServiceCommand.RefreshOverlayMarkers -> overlayManager?.refreshMarkers()
+                    ServiceCommand.StartRecording -> {
+                        stopAutomation()
+                        overlayManager?.startRecording()
+                    }
+                    ServiceCommand.StopRecording -> {
+                        overlayManager?.stopRecording()
+                    }
+                    ServiceCommand.ToggleRecording -> {
+                        if (AutomationBridge.isRecording.value) {
+                            overlayManager?.stopRecording()
+                        } else {
+                            stopAutomation()
+                            overlayManager?.startRecording()
+                        }
+                    }
                 }
             }
         }
@@ -80,8 +106,26 @@ class AutoTapAccessibilityService : AccessibilityService() {
         // No screen content inspection needed; gestures are triggered solely by user configuration.
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        overlayManager?.onConfigurationChanged()
+    }
+
     override fun onInterrupt() {
         stopAutomation()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        stopAutomation()
+        overlayManager?.hideOverlay()
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        stopAutomation()
+        overlayManager?.hideOverlay()
+        AutomationBridge.setServiceConnected(false)
+        return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
@@ -93,15 +137,25 @@ class AutoTapAccessibilityService : AccessibilityService() {
     }
 
     private fun startAutomation() {
+        if (AutomationBridge.isRecording.value) return
         if (executionJob?.isActive == true) return
         val profileWithSteps = AutomationBridge.activeProfile.value ?: return
         if (profileWithSteps.steps.isEmpty()) return
 
         AutomationBridge.setRunning(true)
+        val overlayTouchabilityChanged = overlayManager?.updateRunningState(
+            isRunning = true,
+            activeStepIndex = -1,
+        ) ?: false
 
         executionJob = serviceScope.launch {
             try {
-                runProfileLoop(profileWithSteps)
+                // Wait for WindowManager/InputDispatcher to commit FLAG_NOT_TOUCHABLE on overlay
+                // windows and clear the physical touch transition from pressing Play.
+                delay(initialExecutionSettleMs(overlayTouchabilityChanged))
+                if (isActive && AutomationBridge.isRunning.value) {
+                    runProfileLoop(profileWithSteps)
+                }
             } finally {
                 AutomationBridge.setRunning(false)
                 overlayManager?.updateRunningState(
@@ -123,12 +177,13 @@ class AutoTapAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun CoroutineScope.runProfileLoop(profileWithSteps: AutomationProfileWithSteps) {
-        val profile = profileWithSteps.profile
         val startTimeMs = System.currentTimeMillis()
         var cycle = 0
 
         while (isActive && AutomationBridge.isRunning.value) {
-            val steps = AutomationBridge.activeProfile.value?.steps ?: profileWithSteps.steps
+            val latest = AutomationBridge.activeProfile.value ?: profileWithSteps
+            val profile = latest.profile
+            val steps = latest.steps
             if (steps.isEmpty()) break
 
             when (profile.repeatMode) {
@@ -145,9 +200,10 @@ class AutoTapAccessibilityService : AccessibilityService() {
             for ((index, step) in steps.withIndex()) {
                 if (!isActive || !AutomationBridge.isRunning.value) break
 
-                if (profile.repeatMode == RepeatMode.DURATION_SECONDS) {
+                val currentProfile = AutomationBridge.activeProfile.value?.profile ?: profile
+                if (currentProfile.repeatMode == RepeatMode.DURATION_SECONDS) {
                     val elapsedMs = System.currentTimeMillis() - startTimeMs
-                    if (elapsedMs >= profile.durationSeconds.coerceAtLeast(1) * 1000L) break
+                    if (elapsedMs >= currentProfile.durationSeconds.coerceAtLeast(1) * 1000L) break
                 }
 
                 AutomationBridge.setActiveStepIndex(index)
@@ -156,7 +212,15 @@ class AutoTapAccessibilityService : AccessibilityService() {
                     activeStepIndex = index,
                 )
 
-                val outcome = executeSingleStep(step, profile.randomOffsetPx)
+                var outcome = executeSingleStep(step, currentProfile.randomOffsetPx)
+                if (outcome == StepOutcome.FAILED && isActive && AutomationBridge.isRunning.value) {
+                    // Retry once after a brief settle if InputDispatcher cancelled/rejected the gesture
+                    // (common on early steps right after overlay flag updates on Android 12-15).
+                    delay(GESTURE_RETRY_DELAY_MS)
+                    if (isActive && AutomationBridge.isRunning.value) {
+                        outcome = executeSingleStep(step, currentProfile.randomOffsetPx)
+                    }
+                }
                 if (outcome == StepOutcome.HIT_CONTROL_BAR) {
                     handleControlBarCollision(index)
                     return
@@ -166,8 +230,8 @@ class AutoTapAccessibilityService : AccessibilityService() {
                     pulseHaptic()
                 }
 
-                val extraDelay = if (profile.randomDelayMaxMs > 0) {
-                    Random.nextLong(0L, profile.randomDelayMaxMs.toLong() + 1L)
+                val extraDelay = if (currentProfile.randomDelayMaxMs > 0) {
+                    Random.nextLong(0L, currentProfile.randomDelayMaxMs.toLong() + 1L)
                 } else {
                     0L
                 }
@@ -185,7 +249,7 @@ class AutoTapAccessibilityService : AccessibilityService() {
 
     private fun handleControlBarCollision(stepIndex: Int) {
         val lang = AutomationBridge.language.value
-        val warningMsg = if (lang == com.example.data.AppLanguage.EN) {
+        val warningMsg = if (lang == AppLanguage.EN) {
             "Step #${stepIndex + 1} hit the floating bar — automation force-stopped."
         } else {
             "Cảnh báo: Điểm #${stepIndex + 1} chạm vào thanh nổi — đã cưỡng ép dừng."
@@ -214,6 +278,23 @@ class AutoTapAccessibilityService : AccessibilityService() {
         return false
     }
 
+    private fun polylineHitsControlBar(points: List<Pair<Float, Float>>): Boolean {
+        val bounds: RectF = overlayManager?.getControlBarScreenBounds() ?: return false
+        for (i in 0 until points.lastIndex) {
+            val (sx, sy) = points[i]
+            val (ex, ey) = points[i + 1]
+            val dist = hypot(ex - sx, ey - sy)
+            val subSamples = (dist / 24f).toInt().coerceIn(6, 32)
+            for (k in 0..subSamples) {
+                val t = k / subSamples.toFloat()
+                val px = sx + (ex - sx) * t
+                val py = sy + (ey - sy) * t
+                if (bounds.contains(px, py)) return true
+            }
+        }
+        return false
+    }
+
     private suspend fun executeSingleStep(
         step: AutomationStepEntity,
         randomOffsetPx: Int,
@@ -223,7 +304,7 @@ class AutoTapAccessibilityService : AccessibilityService() {
                 val (tx, ty) = jitterPoint(step.x, step.y, randomOffsetPx)
                 if (hitsControlBar(tx, ty)) return StepOutcome.HIT_CONTROL_BAR
                 val path = Path().apply { moveTo(tx, ty) }
-                val duration = step.holdDurationMs.coerceIn(30L, 400L)
+                val duration = step.holdDurationMs.coerceIn(20L, 1000L)
                 if (dispatchPathGesture(path, duration)) StepOutcome.SUCCESS else StepOutcome.FAILED
             }
 
@@ -231,20 +312,114 @@ class AutoTapAccessibilityService : AccessibilityService() {
                 val (tx, ty) = jitterPoint(step.x, step.y, randomOffsetPx)
                 if (hitsControlBar(tx, ty)) return StepOutcome.HIT_CONTROL_BAR
                 val path = Path().apply { moveTo(tx, ty) }
-                val duration = step.holdDurationMs.coerceIn(300L, 5000L)
+                val duration = step.holdDurationMs.coerceIn(100L, 60000L)
                 if (dispatchPathGesture(path, duration)) StepOutcome.SUCCESS else StepOutcome.FAILED
             }
 
             ActionType.SWIPE -> {
-                val (sx, sy) = jitterPoint(step.x, step.y, randomOffsetPx)
-                val (ex, ey) = jitterPoint(step.endX, step.endY, randomOffsetPx)
-                if (swipeHitsControlBar(sx, sy, ex, ey)) return StepOutcome.HIT_CONTROL_BAR
-                val path = Path().apply {
-                    moveTo(sx, sy)
-                    lineTo(ex, ey)
+                val poly = step.decodePathPoints()
+                if (poly.size >= 2) {
+                    val (dx, dy) = if (randomOffsetPx > 0) {
+                        Random.nextInt(-randomOffsetPx, randomOffsetPx + 1).toFloat() to
+                            Random.nextInt(-randomOffsetPx, randomOffsetPx + 1).toFloat()
+                    } else {
+                        0f to 0f
+                    }
+                    val shifted = poly.map { (px, py) ->
+                        (px + dx).coerceAtLeast(1f) to (py + dy).coerceAtLeast(1f)
+                    }
+                    if (polylineHitsControlBar(shifted)) return StepOutcome.HIT_CONTROL_BAR
+                    val path = Path().apply {
+                        var lastX = shifted[0].first
+                        var lastY = shifted[0].second
+                        moveTo(lastX, lastY)
+                        for (i in 1 until shifted.size) {
+                            val nx = shifted[i].first
+                            val ny = shifted[i].second
+                            if (nx != lastX || ny != lastY) {
+                                lineTo(nx, ny)
+                                lastX = nx
+                                lastY = ny
+                            }
+                        }
+                    }
+                    val duration = step.holdDurationMs.coerceIn(40L, 60000L)
+                    if (dispatchPathGesture(path, duration)) StepOutcome.SUCCESS else StepOutcome.FAILED
+                } else {
+                    val (sx, sy) = jitterPoint(step.x, step.y, randomOffsetPx)
+                    val (ex, ey) = jitterPoint(step.endX, step.endY, randomOffsetPx)
+                    if (swipeHitsControlBar(sx, sy, ex, ey)) return StepOutcome.HIT_CONTROL_BAR
+                    val path = Path().apply {
+                        moveTo(sx, sy)
+                        lineTo(ex, ey)
+                    }
+                    val duration = step.holdDurationMs.coerceIn(40L, 60000L)
+                    if (dispatchPathGesture(path, duration)) StepOutcome.SUCCESS else StepOutcome.FAILED
                 }
-                val duration = step.holdDurationMs.coerceIn(150L, 3000L)
-                if (dispatchPathGesture(path, duration)) StepOutcome.SUCCESS else StepOutcome.FAILED
+            }
+
+            ActionType.MULTI_TOUCH -> {
+                val strokes = step.decodeMultiStrokes()
+                if (strokes.isEmpty()) {
+                    val (tx, ty) = jitterPoint(step.x, step.y, randomOffsetPx)
+                    if (hitsControlBar(tx, ty)) return StepOutcome.HIT_CONTROL_BAR
+                    val path = Path().apply { moveTo(tx, ty) }
+                    if (dispatchPathGesture(path, step.holdDurationMs.coerceIn(25L, 60000L))) {
+                        StepOutcome.SUCCESS
+                    } else {
+                        StepOutcome.FAILED
+                    }
+                } else {
+                    val (dx, dy) = if (randomOffsetPx > 0) {
+                        Random.nextInt(-randomOffsetPx, randomOffsetPx + 1).toFloat() to
+                            Random.nextInt(-randomOffsetPx, randomOffsetPx + 1).toFloat()
+                    } else {
+                        0f to 0f
+                    }
+                    val maxStrokes = GestureDescription.getMaxStrokeCount().coerceIn(2, 10)
+                    val builder = GestureDescription.Builder()
+                    var added = 0
+                    var maxEndMs = 25L
+                    for (stroke in strokes.take(maxStrokes)) {
+                        val shifted = stroke.points.map { (px, py) ->
+                            (px + dx).coerceAtLeast(1f) to (py + dy).coerceAtLeast(1f)
+                        }
+                        if (shifted.isEmpty()) continue
+                        if (shifted.size == 1) {
+                            if (hitsControlBar(shifted[0].first, shifted[0].second)) {
+                                return StepOutcome.HIT_CONTROL_BAR
+                            }
+                        } else if (polylineHitsControlBar(shifted)) {
+                            return StepOutcome.HIT_CONTROL_BAR
+                        }
+                        val path = Path().apply {
+                            moveTo(shifted[0].first, shifted[0].second)
+                            var lastX = shifted[0].first
+                            var lastY = shifted[0].second
+                            for (i in 1 until shifted.size) {
+                                val nx = shifted[i].first
+                                val ny = shifted[i].second
+                                if (nx != lastX || ny != lastY) {
+                                    lineTo(nx, ny)
+                                    lastX = nx
+                                    lastY = ny
+                                }
+                            }
+                        }
+                        val startMs = stroke.startOffsetMs.coerceIn(0L, 59900L)
+                        val durMs = stroke.durationMs.coerceIn(25L, (60000L - startMs).coerceAtLeast(25L))
+                        if (startMs + durMs > maxEndMs) maxEndMs = startMs + durMs
+                        builder.addStroke(GestureDescription.StrokeDescription(path, startMs, durMs))
+                        added++
+                    }
+                    if (added == 0) {
+                        StepOutcome.FAILED
+                    } else if (dispatchBuiltGesture(builder.build(), maxEndMs)) {
+                        StepOutcome.SUCCESS
+                    } else {
+                        StepOutcome.FAILED
+                    }
+                }
             }
 
             ActionType.KEY_BACK ->
@@ -266,28 +441,37 @@ class AutoTapAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun dispatchPathGesture(path: Path, durationMs: Long): Boolean {
-        return suspendCancellableCoroutine { cont ->
-            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-            val gesture = GestureDescription.Builder().addStroke(stroke).build()
-            val dispatched = dispatchGesture(
-                gesture,
-                object : GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(true)
-                    }
-
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        if (cont.isActive) cont.resume(false)
-                    }
-                },
-                null,
-            )
-            if (!dispatched && cont.isActive) {
-                cont.resume(false)
-            }
-        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        return dispatchBuiltGesture(gesture, durationMs)
     }
 
+    private suspend fun dispatchBuiltGesture(
+        gesture: GestureDescription,
+        expectedDurationMs: Long = 1000L,
+    ): Boolean {
+        val timeoutMs = (expectedDurationMs.coerceAtLeast(50L) + 2500L).coerceAtMost(65000L)
+        return withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine { cont ->
+                val dispatched = dispatchGesture(
+                    gesture,
+                    object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(true)
+                        }
+
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(false)
+                        }
+                    },
+                    null,
+                )
+                if (!dispatched && cont.isActive) {
+                    cont.resume(false)
+                }
+            }
+        } ?: false
+    }
 
     private fun pulseHaptic() {
         try {
@@ -330,6 +514,16 @@ class AutoTapAccessibilityService : AccessibilityService() {
                 }
             }
         } catch (_: Exception) {
+        }
+    }
+
+    companion object {
+        internal const val OVERLAY_COMMIT_SETTLE_MS = 120L
+        internal const val PLAY_TRANSITION_SETTLE_MS = 60L
+        internal const val GESTURE_RETRY_DELAY_MS = 60L
+
+        internal fun initialExecutionSettleMs(overlayTouchabilityChanged: Boolean): Long {
+            return if (overlayTouchabilityChanged) OVERLAY_COMMIT_SETTLE_MS else PLAY_TRANSITION_SETTLE_MS
         }
     }
 }

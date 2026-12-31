@@ -1,16 +1,20 @@
 package com.example.service
 
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Gravity
@@ -19,15 +23,22 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import com.example.data.ActionType
 import com.example.data.AppLanguage
+import com.example.data.AutomationProfileEntity
+import com.example.data.AutomationProfileWithSteps
 import com.example.data.AutomationRepository
 import com.example.data.AutomationStepEntity
+import com.example.data.ProfileMode
+import com.example.data.RepeatMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -39,6 +50,8 @@ class AutoTapOverlayManager(
     private val windowManager: WindowManager,
     private val repository: AutomationRepository,
     private val scope: CoroutineScope,
+    private val dispatchGestureThrough: suspend (GestureDescription, Long) -> Boolean,
+    private val dispatchGlobalAction: (Int) -> Boolean,
 ) {
     private val density = context.resources.displayMetrics.density
     private fun dp(value: Float): Int = (value * density).roundToInt()
@@ -51,14 +64,38 @@ class AutoTapOverlayManager(
     private var isCollapsed = false
 
     private var swipeConnectorView: SwipeConnectorOverlayView? = null
+    private var swipeConnectorParams: WindowManager.LayoutParams? = null
+    private var recorderOverlay: ActionRecorderOverlay? = null
     private var stepPopupView: View? = null
+    private var loopPopupView: View? = null
     private var saveToastView: View? = null
     private var saveToastJob: Job? = null
     private var warningBannerView: View? = null
     private var warningBannerJob: Job? = null
     private var barFlashJob: Job? = null
+    private var recordingTimerJob: Job? = null
+    private var recordingStartUptimeMs: Long = 0L
+
+    private var buttonsHost: LinearLayout? = null
+    private var lastBarLandscape: Boolean? = null
+    private var lastBarRunning: Boolean? = null
+    private var lastStyledRunning: Boolean? = null
+    private var lastStyledActiveStepIndex: Int? = null
 
     private var playPauseBtn: TextView? = null
+    private var recordBtn: TextView? = null
+    private var recordTimerBadge: TextView? = null
+    private var passThroughBtn: TextView? = null
+    private var recBackBtn: TextView? = null
+    private var recHomeBtn: TextView? = null
+    private var recRecentsBtn: TextView? = null
+    private var addTapBtn: TextView? = null
+    private var addSwipeBtn: TextView? = null
+    private var removeStepBtn: TextView? = null
+    private var loopBtn: TextView? = null
+    private var saveBtn: TextView? = null
+    private var collapseBtnView: TextView? = null
+    private var closeBtnView: TextView? = null
     private var keySummaryRow: LinearLayout? = null
 
     private data class MarkerEntry(
@@ -92,14 +129,34 @@ class AutoTapOverlayManager(
         AutomationBridge.ensureDefaultProfileIfEmpty(w / 2f, h / 2f)
 
         addSwipeConnectorView()
+        recorderOverlay = ActionRecorderOverlay(
+            context = context,
+            windowManager = windowManager,
+            scope = scope,
+            dispatchGestureThrough = dispatchGestureThrough,
+            onStepCountChanged = { count ->
+                AutomationBridge.setRecordedStepCount(count)
+            },
+        ).also { it.attach(w, h) }
         addControlBarView()
         refreshMarkers()
         AutomationBridge.setOverlayVisible(true)
     }
 
     fun hideOverlay() {
+        recordingTimerJob?.cancel()
+        recordingTimerJob = null
+        recordingStartUptimeMs = 0L
+        if (recorderOverlay?.isRecording == true) {
+            recorderOverlay?.stopRecording()
+        }
+        AutomationBridge.setRecording(false, 0)
+        recorderOverlay?.detach()
+        recorderOverlay = null
+
         isCollapsed = false
         dismissStepPopup()
+        dismissLoopPopup()
         dismissSaveToast()
         dismissWarningBanner()
         barFlashJob?.cancel()
@@ -107,12 +164,206 @@ class AutoTapOverlayManager(
         removeAllMarkers()
         swipeConnectorView?.let { safeRemoveView(it) }
         swipeConnectorView = null
+        swipeConnectorParams = null
         controlBarView?.let { safeRemoveView(it) }
         controlBarView = null
         controlBarParams = null
+        buttonsHost = null
+        lastBarLandscape = null
+        lastBarRunning = null
+        lastStyledRunning = null
+        lastStyledActiveStepIndex = null
         playPauseBtn = null
+        recordBtn = null
+        recordTimerBadge = null
+        passThroughBtn = null
+        recBackBtn = null
+        recHomeBtn = null
+        recRecentsBtn = null
+        addTapBtn = null
+        addSwipeBtn = null
+        removeStepBtn = null
+        loopBtn = null
+        saveBtn = null
+        collapseBtnView = null
+        closeBtnView = null
         keySummaryRow = null
         AutomationBridge.setOverlayVisible(false)
+    }
+
+    fun onConfigurationChanged() {
+        val (w, h) = screenDimensions()
+        recorderOverlay?.resize(w, h)
+        val connector = swipeConnectorView
+        val connParams = swipeConnectorParams
+        if (connector != null && connParams != null && connector.visibility == View.VISIBLE &&
+            (connParams.width != w || connParams.height != h)
+        ) {
+            connParams.width = w
+            connParams.height = h
+            connParams.x = 0
+            connParams.y = 0
+            safeUpdateView(connector, connParams)
+            connector.requestLayout()
+            connector.invalidate()
+        }
+        val isLandscape = w > h
+        if (controlBarView != null && lastBarLandscape != isLandscape) {
+            relayoutControlBar(force = true)
+        }
+        val bar = controlBarView
+        val barParams = controlBarParams
+        if (bar != null && barParams != null) {
+            val estWidth = if (isLandscape) dp(96f) else dp(52f)
+            val maxX = (w - bar.width.coerceAtLeast(estWidth)).coerceAtLeast(0)
+            val maxY = (h - bar.height.coerceAtLeast(dp(120f))).coerceAtLeast(0)
+            val clampedX = barParams.x.coerceIn(0, maxX)
+            val clampedY = barParams.y.coerceIn(0, maxY)
+            if (clampedX != barParams.x || clampedY != barParams.y) {
+                barParams.x = clampedX
+                barParams.y = clampedY
+                safeUpdateView(bar, barParams)
+            }
+        }
+        markerEntries.forEach { entry ->
+            val maxMarkerX = (w - markerHalfPx).coerceAtLeast(0)
+            val maxMarkerY = (h - markerHalfPx).coerceAtLeast(0)
+            val mx = entry.params.x.coerceIn(-markerHalfPx / 2, maxMarkerX)
+            val my = entry.params.y.coerceIn(0, maxMarkerY)
+            if (mx != entry.params.x || my != entry.params.y) {
+                entry.params.x = mx
+                entry.params.y = my
+                safeUpdateView(entry.view, entry.params)
+            }
+        }
+    }
+
+    fun startRecording() {
+        if (controlBarView == null) {
+            showOverlay()
+        }
+        onConfigurationChanged()
+        val recorder = recorderOverlay ?: return
+        if (recorder.isRecording) return
+
+        dismissStepPopup()
+        dismissLoopPopup()
+        dismissSaveToast()
+        dismissWarningBanner()
+
+        isCollapsed = false
+        collapseBtnView?.text = "▴"
+        AutomationBridge.setRecording(true, 0)
+        applyRecordingBarState(recording = true)
+        applyMarkersState(isRunning = false, activeStepIndex = -1)
+        recorder.startRecording()
+
+        recordingStartUptimeMs = SystemClock.uptimeMillis()
+        recordTimerBadge?.text = "00:00"
+        recordingTimerJob?.cancel()
+        recordingTimerJob = scope.launch {
+            var lastSec = -1L
+            while (isActive && recorder.isRecording) {
+                val elapsedMs = (SystemClock.uptimeMillis() - recordingStartUptimeMs).coerceAtLeast(0L)
+                val sec = elapsedMs / 1000L
+                if (sec != lastSec) {
+                    lastSec = sec
+                    recordTimerBadge?.text = formatRecordingClock(elapsedMs)
+                    AutomationBridge.setRecordingElapsedMs(elapsedMs)
+                }
+                delay(250L)
+            }
+        }
+    }
+
+    fun stopRecording() {
+        val recorder = recorderOverlay ?: return
+        if (!recorder.isRecording) return
+
+        recordingTimerJob?.cancel()
+        recordingTimerJob = null
+        recordingStartUptimeMs = 0L
+
+        val (recordedSteps, totalElapsedMs) = recorder.stopRecording()
+        AutomationBridge.setRecording(false, 0)
+        applyRecordingBarState(recording = false)
+
+        if (recordedSteps.isNotEmpty()) {
+            val (w, h) = screenDimensions()
+            val current = AutomationBridge.activeProfile.value ?: AutomationBridge.ensureDefaultProfileIfEmpty(w / 2f, h / 2f)
+            val profileId = current.profile.id
+            val normalizedSteps = recordedSteps.mapIndexed { idx, s ->
+                s.copy(orderIndex = idx, profileId = profileId)
+            }
+            val cleanProfile = if (current.profile.mode == ProfileMode.ACTION_SIMULATION) {
+                current.profile.copy(randomDelayMaxMs = 0, randomOffsetPx = 0)
+            } else {
+                current.profile
+            }
+            val updated = current.copy(profile = cleanProfile, rawSteps = normalizedSteps)
+            AutomationBridge.setActiveProfile(updated, refreshOverlay = false)
+            persistActiveProfile(showConfirmation = false)
+
+            val lang = AutomationBridge.language.value
+            val durationText = formatDurationSeconds(totalElapsedMs, lang == AppLanguage.EN)
+            val msg = if (lang == AppLanguage.EN) {
+                "✓ Recorded $durationText! Press ▶ to replay."
+            } else {
+                "✓ Đã ghi bản ghi $durationText! Nhấn ▶ để phát lại."
+            }
+            showSaveToast(msg)
+        } else {
+            val lang = AutomationBridge.language.value
+            val msg = if (lang == AppLanguage.EN) {
+                "Recording cancelled (no actions captured)"
+            } else {
+                "Đã dừng ghi (chưa có hành động nào)"
+            }
+            showSaveToast(msg)
+        }
+
+        refreshMarkers()
+    }
+
+    private fun formatRecordingClock(elapsedMs: Long): String {
+        val totalSec = (elapsedMs / 1000L).coerceAtLeast(0L)
+        val mins = totalSec / 60L
+        val secs = totalSec % 60L
+        return String.format(Locale.US, "%02d:%02d", mins, secs)
+    }
+
+    private fun formatDurationSeconds(durationMs: Long, isEn: Boolean): String {
+        val secStr = String.format(Locale.US, "%.1f", (durationMs.coerceAtLeast(100L) / 1000.0))
+        return if (isEn) "${secStr}s" else "$secStr giây"
+    }
+
+    private fun applyRecordingBarState(recording: Boolean) {
+        recordBtn?.apply {
+            text = if (recording) "■" else "●"
+            background = pillDrawable(
+                fillColor = if (recording) Color.parseColor("#FF5252") else Color.parseColor("#3B1020"),
+                strokeColor = if (recording) Color.parseColor("#FFFFD6DE") else Color.parseColor("#FFFF4D6D"),
+                strokeWidthPx = dp(1f),
+                cornerRadiusPx = dp(14f).toFloat(),
+            )
+            setTextColor(if (recording) Color.WHITE else Color.parseColor("#FFFF4D6D"))
+        }
+        recordTimerBadge?.text = "00:00"
+        updatePassThroughButtonUi(paused = false)
+        relayoutControlBar(force = true)
+    }
+
+    private fun updatePassThroughButtonUi(paused: Boolean) {
+        passThroughBtn?.apply {
+            text = if (paused) "👆" else "✋"
+            background = pillDrawable(
+                fillColor = if (paused) Color.parseColor("#0284C7") else Color.parseColor("#1E293B"),
+                strokeColor = if (paused) Color.parseColor("#7DD3FC") else Color.parseColor("#475569"),
+                strokeWidthPx = dp(1f),
+                cornerRadiusPx = dp(14f).toFloat(),
+            )
+            setTextColor(if (paused) Color.WHITE else Color.parseColor("#E2E8F0"))
+        }
     }
 
     fun getControlBarScreenBounds(): RectF? {
@@ -212,12 +463,29 @@ class AutoTapOverlayManager(
         warningBannerView = null
     }
 
-    fun updateRunningState(isRunning: Boolean, activeStepIndex: Int) {
-        applyMarkersState(isRunning = isRunning, activeStepIndex = activeStepIndex)
-
+    fun updateRunningState(isRunning: Boolean, activeStepIndex: Int): Boolean {
+        var overlayTouchabilityChanged = false
         if (isRunning) {
-            dismissStepPopup()
+            if (stepPopupView != null) {
+                dismissStepPopup()
+                overlayTouchabilityChanged = true
+            }
+            if (loopPopupView != null) {
+                dismissLoopPopup()
+                overlayTouchabilityChanged = true
+            }
+            if (warningBannerView != null) {
+                dismissWarningBanner()
+                overlayTouchabilityChanged = true
+            }
         }
+
+        if (applyMarkersState(isRunning = isRunning, activeStepIndex = activeStepIndex)) {
+            overlayTouchabilityChanged = true
+        }
+
+        if (lastBarRunning == isRunning) return overlayTouchabilityChanged
+        lastBarRunning = isRunning
 
         playPauseBtn?.apply {
             text = if (isRunning) "⏸" else "▶"
@@ -227,44 +495,57 @@ class AutoTapOverlayManager(
             )
             setTextColor(Color.parseColor("#081018"))
         }
+        return overlayTouchabilityChanged
     }
 
     fun refreshMarkers() {
         if (controlBarView == null) return
+        onConfigurationChanged()
         removeAllMarkers()
+        lastStyledRunning = null
+        lastStyledActiveStepIndex = null
 
-        val steps = AutomationBridge.activeProfile.value?.steps.orEmpty()
+        val active = AutomationBridge.activeProfile.value
+        val steps = active?.steps.orEmpty()
+        val isActionSim = active?.profile?.mode == ProfileMode.ACTION_SIMULATION
         val isRunning = AutomationBridge.isRunning.value
         val activeIdx = AutomationBridge.activeStepIndex.value
 
-        steps.forEachIndexed { index, step ->
-            if (step.actionType.isCoordinateAction) {
-                addMarkerWindow(
-                    stepIndex = index,
-                    step = step,
-                    isSwipeEnd = false,
-                    isRunning = isRunning,
-                    isActive = isRunning && index == activeIdx,
-                )
-                if (step.actionType.isSwipeAction) {
+        if (!isActionSim) {
+            steps.forEachIndexed { index, step ->
+                if (step.actionType.isCoordinateAction) {
                     addMarkerWindow(
                         stepIndex = index,
                         step = step,
-                        isSwipeEnd = true,
+                        isSwipeEnd = false,
                         isRunning = isRunning,
                         isActive = isRunning && index == activeIdx,
                     )
+                    if (step.actionType.isSwipeAction) {
+                        addMarkerWindow(
+                            stepIndex = index,
+                            step = step,
+                            isSwipeEnd = true,
+                            isRunning = isRunning,
+                            isActive = isRunning && index == activeIdx,
+                        )
+                    }
                 }
             }
+            swipeConnectorView?.updateSteps(steps)
+        } else {
+            swipeConnectorView?.updateSteps(emptyList())
         }
 
         updateKeySummaryChips(steps)
-        swipeConnectorView?.updateSteps(steps)
+        relayoutControlBar(force = true)
         applyMarkersState(isRunning = isRunning, activeStepIndex = activeIdx)
     }
 
-    private fun applyMarkersState(isRunning: Boolean, activeStepIndex: Int) {
-        val shouldHide = isCollapsed
+    private fun applyMarkersState(isRunning: Boolean, activeStepIndex: Int): Boolean {
+        val isRecording = recorderOverlay?.isRecording == true
+        val isActionSim = AutomationBridge.activeProfile.value?.profile?.mode == ProfileMode.ACTION_SIMULATION
+        val shouldHide = isCollapsed || isRecording || isActionSim
         val makeUntouchable = isRunning || shouldHide
         val markerFlags = baseOverlayFlags() or if (makeUntouchable) {
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
@@ -272,7 +553,32 @@ class AutoTapOverlayManager(
             0
         }
 
-        swipeConnectorView?.visibility = if (shouldHide) View.GONE else View.VISIBLE
+        val hasConnectors = swipeConnectorView?.hasSteps() == true
+        val showConnectors = !shouldHide && hasConnectors
+        val connector = swipeConnectorView
+        val connParams = swipeConnectorParams
+        if (connector != null && connParams != null) {
+            val targetVis = if (showConnectors) View.VISIBLE else View.GONE
+            if (connector.visibility != targetVis) {
+                connector.visibility = targetVis
+            }
+            if (showConnectors) {
+                val (w, h) = screenDimensions()
+                if (connParams.width != w || connParams.height != h) {
+                    connParams.width = w
+                    connParams.height = h
+                    safeUpdateView(connector, connParams)
+                }
+            } else if (connParams.width != 1 || connParams.height != 1) {
+                connParams.width = 1
+                connParams.height = 1
+                safeUpdateView(connector, connParams)
+            }
+        }
+
+        var becameUntouchable = false
+        val previousStyledActive = lastStyledActiveStepIndex
+        val needsFullRestyle = lastStyledRunning != isRunning || previousStyledActive == null
 
         markerEntries.forEach { entry ->
             val targetVisibility = if (shouldHide) View.GONE else View.VISIBLE
@@ -280,12 +586,25 @@ class AutoTapOverlayManager(
                 entry.view.visibility = targetVisibility
             }
             if (entry.params.flags != markerFlags) {
+                val wasTouchable = (entry.params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0
+                if (wasTouchable && makeUntouchable) {
+                    becameUntouchable = true
+                }
                 entry.params.flags = markerFlags
                 safeUpdateView(entry.view, entry.params)
             }
-            val isActive = isRunning && entry.stepIndex == activeStepIndex
-            styleMarkerView(entry.view, entry.stepIndex, entry.isSwipeEnd, isActive)
+            if (!shouldHide && (needsFullRestyle ||
+                    entry.stepIndex == activeStepIndex ||
+                    entry.stepIndex == previousStyledActive)
+            ) {
+                val isActive = isRunning && entry.stepIndex == activeStepIndex
+                styleMarkerView(entry.view, entry.stepIndex, entry.isSwipeEnd, isActive)
+            }
         }
+
+        lastStyledRunning = isRunning
+        lastStyledActiveStepIndex = activeStepIndex
+        return becameUntouchable
     }
 
     private fun baseOverlayFlags(): Int {
@@ -311,7 +630,10 @@ class AutoTapOverlayManager(
             gravity = Gravity.TOP or Gravity.START
             this.x = x
             this.y = y
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
@@ -319,17 +641,19 @@ class AutoTapOverlayManager(
     }
 
     private fun addSwipeConnectorView() {
-        val (w, h) = screenDimensions()
-        val connector = SwipeConnectorOverlayView(context, density)
+        val connector = SwipeConnectorOverlayView(context, density).apply {
+            visibility = View.GONE
+        }
         val params = createOverlayParams(
-            width = w,
-            height = h,
+            width = 1,
+            height = 1,
             x = 0,
             y = 0,
             extraFlags = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
         )
         windowManager.addView(connector, params)
         swipeConnectorView = connector
+        swipeConnectorParams = params
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -363,72 +687,146 @@ class AutoTapOverlayManager(
             textColor = Color.parseColor("#081018"),
             bold = true,
         ) {
-            AutomationBridge.sendCommand(ServiceCommand.ToggleExecution)
+            if (!AutomationBridge.isRunning.value &&
+                AutomationBridge.activeProfile.value?.steps.isNullOrEmpty()
+            ) {
+                val isEn = AutomationBridge.language.value == AppLanguage.EN
+                showSaveToast(
+                    if (isEn) {
+                        "No actions yet — press ● to record first"
+                    } else {
+                        "Chưa có thao tác — nhấn ● để ghi trước"
+                    }
+                )
+            } else {
+                AutomationBridge.sendCommand(ServiceCommand.ToggleExecution)
+            }
         }
         playPauseBtn = playBtn
-        barContainer.addView(playBtn, buttonLayoutParams())
 
-        val collapsibleGroup = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
+        val recBtn = createBarButton(
+            label = "●",
+            bgColor = Color.parseColor("#3B1020"),
+            textColor = Color.parseColor("#FFFF4D6D"),
+            bold = true,
+        ) {
+            AutomationBridge.sendCommand(ServiceCommand.ToggleRecording)
+        }.apply {
+            background = pillDrawable(
+                fillColor = Color.parseColor("#3B1020"),
+                strokeColor = Color.parseColor("#FFFF4D6D"),
+                strokeWidthPx = dp(1f),
+                cornerRadiusPx = dp(14f).toFloat(),
+            )
+        }
+        recordBtn = recBtn
+
+        val recBadge = TextView(context).apply {
+            text = "00:00"
+            setTextColor(Color.parseColor("#FFFF8FA3"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.MONOSPACE
+            maxLines = 1
+            gravity = Gravity.CENTER
+            setPadding(dp(2f), 0, dp(2f), 0)
+            background = pillDrawable(Color.parseColor("#2A0B14"), cornerRadiusPx = dp(14f).toFloat())
+        }
+        recordTimerBadge = recBadge
+
+        passThroughBtn = createBarButton(
+            label = "✋",
+            bgColor = Color.parseColor("#1E293B"),
+            textColor = Color.parseColor("#E2E8F0"),
+            bold = false,
+        ) {
+            val recorder = recorderOverlay ?: return@createBarButton
+            if (!recorder.isRecording) return@createBarButton
+            val nextPaused = !recorder.isPassThroughPaused
+            recorder.setPassThroughPaused(nextPaused)
+            updatePassThroughButtonUi(nextPaused)
+            val isEn = AutomationBridge.language.value == AppLanguage.EN
+            val msg = if (nextPaused) {
+                if (isEn) "Direct touch mode (pausing capture)" else "Chạm trực tiếp xuống app (tạm ngưng ghi)"
+            } else {
+                if (isEn) "Capturing & forwarding touches" else "Đang ghi & truyền chạm xuống app"
+            }
+            showSaveToast(msg)
         }
 
-        collapsibleGroup.addView(
-            createBarButton(
-                label = "+",
-                bgColor = Color.parseColor("#1E293B"),
-                textColor = Color.parseColor("#00E5FF"),
-                bold = true,
-            ) {
-                addStepToActiveProfile(ActionType.TAP)
-            },
-            buttonLayoutParams(),
-        )
-
-        collapsibleGroup.addView(
-            createBarButton(
-                label = "↗",
-                bgColor = Color.parseColor("#1E293B"),
-                textColor = Color.parseColor("#38BDF8"),
-                bold = true,
-            ) {
-                addStepToActiveProfile(ActionType.SWIPE)
-            },
-            buttonLayoutParams(),
-        )
-
-        collapsibleGroup.addView(
-            createBarButton(
-                label = "−",
-                bgColor = Color.parseColor("#1E293B"),
-                textColor = Color.parseColor("#F87171"),
-                bold = true,
-            ) {
-                removeLastStepFromActiveProfile()
-            },
-            buttonLayoutParams(),
-        )
-
-        val keyChips = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
+        recBackBtn = createBarButton(
+            label = "◀",
+            bgColor = Color.parseColor("#1E293B"),
+            textColor = Color.parseColor("#FBBF24"),
+            bold = true,
+        ) {
+            recorderOverlay?.recordSystemKey(ActionType.KEY_BACK)
+            dispatchGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
         }
-        keySummaryRow = keyChips
-        collapsibleGroup.addView(keyChips)
 
-        collapsibleGroup.addView(
-            createBarButton(
-                label = "💾",
-                bgColor = Color.parseColor("#17253B"),
-                textColor = Color.parseColor("#E2E8F0"),
-                bold = false,
-            ) {
-                persistActiveProfile(showConfirmation = true)
-            },
-            buttonLayoutParams(),
-        )
+        recHomeBtn = createBarButton(
+            label = "⌂",
+            bgColor = Color.parseColor("#1E293B"),
+            textColor = Color.parseColor("#FBBF24"),
+            bold = true,
+        ) {
+            recorderOverlay?.recordSystemKey(ActionType.KEY_HOME)
+            dispatchGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+        }
 
-        barContainer.addView(collapsibleGroup)
+        recRecentsBtn = createBarButton(
+            label = "▢",
+            bgColor = Color.parseColor("#1E293B"),
+            textColor = Color.parseColor("#FBBF24"),
+            bold = true,
+        ) {
+            recorderOverlay?.recordSystemKey(ActionType.KEY_RECENTS)
+            dispatchGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
+        }
+
+        addTapBtn = createBarButton(
+            label = "+",
+            bgColor = Color.parseColor("#1E293B"),
+            textColor = Color.parseColor("#00E5FF"),
+            bold = true,
+        ) {
+            addStepToActiveProfile(ActionType.TAP)
+        }
+
+        addSwipeBtn = createBarButton(
+            label = "↗",
+            bgColor = Color.parseColor("#1E293B"),
+            textColor = Color.parseColor("#38BDF8"),
+            bold = true,
+        ) {
+            addStepToActiveProfile(ActionType.SWIPE)
+        }
+
+        removeStepBtn = createBarButton(
+            label = "−",
+            bgColor = Color.parseColor("#1E293B"),
+            textColor = Color.parseColor("#F87171"),
+            bold = true,
+        ) {
+            removeLastStepFromActiveProfile()
+        }
+
+        loopBtn = createBarButton(
+            label = "⏱",
+            bgColor = Color.parseColor("#17253B"),
+            textColor = Color.parseColor("#38BDF8"),
+            bold = true,
+        ) {
+            showLoopSettingsPopup()
+        }
+
+        saveBtn = createBarButton(
+            label = "💾",
+            bgColor = Color.parseColor("#17253B"),
+            textColor = Color.parseColor("#E2E8F0"),
+            bold = false,
+        ) {
+            persistActiveProfile(showConfirmation = true)
+        }
 
         // Expanded -> arrow points UP ("▴"); Collapsed -> arrow points DOWN ("▾")
         lateinit var collapseBtn: TextView
@@ -440,18 +838,19 @@ class AutoTapOverlayManager(
         ) {
             isCollapsed = !isCollapsed
             collapseBtn.text = if (isCollapsed) "▾" else "▴"
-            collapsibleGroup.visibility = if (isCollapsed) View.GONE else View.VISIBLE
             if (isCollapsed) {
                 dismissStepPopup()
+                dismissLoopPopup()
             }
+            relayoutControlBar(force = true)
             applyMarkersState(
                 isRunning = AutomationBridge.isRunning.value,
                 activeStepIndex = AutomationBridge.activeStepIndex.value,
             )
         }
-        barContainer.addView(collapseBtn, buttonLayoutParams())
+        collapseBtnView = collapseBtn
 
-        val closeBtn = createBarButton(
+        closeBtnView = createBarButton(
             label = "✕",
             bgColor = Color.parseColor("#3D1216"),
             textColor = Color.parseColor("#FF5252"),
@@ -460,7 +859,20 @@ class AutoTapOverlayManager(
             AutomationBridge.sendCommand(ServiceCommand.StopExecution)
             hideOverlay()
         }
-        barContainer.addView(closeBtn, buttonLayoutParams())
+
+        val host = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        buttonsHost = host
+        barContainer.addView(host)
+
+        val keyChips = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        keySummaryRow = keyChips
+        barContainer.addView(keyChips)
 
         val params = createOverlayParams(
             width = WindowManager.LayoutParams.WRAP_CONTENT,
@@ -471,14 +883,96 @@ class AutoTapOverlayManager(
 
         attachDragBehavior(dragHandle, barContainer, params) { _, _ -> }
 
-        windowManager.addView(barContainer, params)
         controlBarView = barContainer
         controlBarParams = params
+        relayoutControlBar(force = true)
+        windowManager.addView(barContainer, params)
     }
 
-    private fun buttonLayoutParams(): LinearLayout.LayoutParams {
-        return LinearLayout.LayoutParams(dp(38f), dp(36f)).apply {
-            topMargin = dp(4f)
+    private fun relayoutControlBar(force: Boolean = false) {
+        val host = buttonsHost ?: return
+        val (w, h) = screenDimensions()
+        val isLandscape = w > h
+        if (!force && lastBarLandscape == isLandscape) return
+        lastBarLandscape = isLandscape
+
+        val isRecording = AutomationBridge.isRecording.value
+        val isActionSim = AutomationBridge.activeProfile.value?.profile?.mode == ProfileMode.ACTION_SIMULATION
+        val activeViews: List<View> = when {
+            isRecording -> listOfNotNull(
+                recordBtn,
+                recordTimerBadge,
+                passThroughBtn,
+                recBackBtn,
+                recHomeBtn,
+                recRecentsBtn,
+                closeBtnView,
+            )
+            isCollapsed -> listOfNotNull(
+                playPauseBtn,
+                recordBtn,
+                collapseBtnView,
+                closeBtnView,
+            )
+            isActionSim -> listOfNotNull(
+                playPauseBtn,
+                recordBtn,
+                loopBtn,
+                saveBtn,
+                collapseBtnView,
+                closeBtnView,
+            )
+            else -> listOfNotNull(
+                playPauseBtn,
+                recordBtn,
+                addTapBtn,
+                addSwipeBtn,
+                removeStepBtn,
+                loopBtn,
+                saveBtn,
+                collapseBtnView,
+                closeBtnView,
+            )
+        }
+
+        activeViews.forEach { v ->
+            (v.parent as? android.view.ViewGroup)?.removeView(v)
+        }
+        host.removeAllViews()
+
+        val cols = if (isLandscape) 2 else 1
+        activeViews.chunked(cols).forEach { rowItems ->
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            rowItems.forEachIndexed { idx, btn ->
+                val btnWidth = if (btn === recordTimerBadge) dp(44f) else dp(40f)
+                val lp = LinearLayout.LayoutParams(btnWidth, dp(36f)).apply {
+                    topMargin = dp(4f)
+                    if (cols == 2) {
+                        marginStart = if (idx == 0) 0 else dp(2f)
+                        marginEnd = if (idx == rowItems.lastIndex) 0 else dp(2f)
+                    }
+                }
+                row.addView(btn, lp)
+            }
+            host.addView(row)
+        }
+
+        val chips = keySummaryRow
+        if (chips != null) {
+            chips.visibility = if (isRecording || isCollapsed || chips.childCount == 0) {
+                View.GONE
+            } else {
+                View.VISIBLE
+            }
+        }
+
+        val bar = controlBarView
+        val barParams = controlBarParams
+        if (bar != null && barParams != null && bar.isAttachedToWindow) {
+            safeUpdateView(bar, barParams)
         }
     }
 
@@ -510,15 +1004,17 @@ class AutoTapOverlayManager(
     ) {
         val targetX = if (isSwipeEnd) step.endX else step.x
         val targetY = if (isSwipeEnd) step.endY else step.y
+        val isHidden = isCollapsed || (recorderOverlay?.isRecording == true)
 
         val container = FrameLayout(context).apply {
             layoutParams = FrameLayout.LayoutParams(markerSizePx, markerSizePx)
-            visibility = if (isCollapsed) View.GONE else View.VISIBLE
+            visibility = if (isHidden) View.GONE else View.VISIBLE
         }
         val labelView = TextView(context).apply {
             text = when {
                 step.actionType.isSwipeAction && !isSwipeEnd -> "${stepIndex + 1}A"
                 step.actionType.isSwipeAction && isSwipeEnd -> "${stepIndex + 1}B"
+                step.actionType == ActionType.MULTI_TOUCH -> "${stepIndex + 1}M"
                 step.actionType == ActionType.LONG_PRESS -> "${stepIndex + 1}G"
                 else -> "${stepIndex + 1}"
             }
@@ -538,7 +1034,7 @@ class AutoTapOverlayManager(
             height = markerSizePx,
             x = (targetX - markerHalfPx).roundToInt(),
             y = (targetY - markerHalfPx).roundToInt(),
-            extraFlags = if (isRunning || isCollapsed) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0,
+            extraFlags = if (isRunning || isHidden) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0,
         )
 
         var downRawX = 0f
@@ -548,7 +1044,9 @@ class AutoTapOverlayManager(
         var moved = false
 
         container.setOnTouchListener { view, event ->
-            if (AutomationBridge.isRunning.value || isCollapsed) return@setOnTouchListener false
+            if (AutomationBridge.isRunning.value || isCollapsed || recorderOverlay?.isRecording == true) {
+                return@setOnTouchListener false
+            }
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = event.rawX
@@ -574,10 +1072,8 @@ class AutoTapOverlayManager(
                         .coerceIn(0, screenH - markerHalfPx)
                     safeUpdateView(view, params)
 
-                    val loc = IntArray(2)
-                    view.getLocationOnScreen(loc)
-                    val cx = loc[0] + markerHalfPx.toFloat()
-                    val cy = loc[1] + markerHalfPx.toFloat()
+                    val cx = (params.x + markerHalfPx).toFloat()
+                    val cy = (params.y + markerHalfPx).toFloat()
                     updateStepCoordinate(stepIndex, isSwipeEnd, cx, cy, persist = false)
                     true
                 }
@@ -586,10 +1082,8 @@ class AutoTapOverlayManager(
                     if (!moved) {
                         showStepPopup(stepIndex)
                     } else {
-                        val loc = IntArray(2)
-                        view.getLocationOnScreen(loc)
-                        val cx = loc[0] + markerHalfPx.toFloat()
-                        val cy = loc[1] + markerHalfPx.toFloat()
+                        val cx = (params.x + markerHalfPx).toFloat()
+                        val cy = (params.y + markerHalfPx).toFloat()
                         updateStepCoordinate(stepIndex, isSwipeEnd, cx, cy, persist = true)
                     }
                     true
@@ -604,13 +1098,18 @@ class AutoTapOverlayManager(
     }
 
     private fun styleMarkerView(view: View, stepIndex: Int, isSwipeEnd: Boolean, isActive: Boolean) {
+        val steps = AutomationBridge.activeProfile.value?.steps.orEmpty()
+        val step = steps.getOrNull(stepIndex)
+        val isMulti = step?.actionType == ActionType.MULTI_TOUCH
         val strokeColor = when {
             isActive -> Color.parseColor("#00E676")
+            isMulti -> Color.parseColor("#C084FC")
             isSwipeEnd -> Color.parseColor("#38BDF8")
             else -> Color.parseColor("#00E5FF")
         }
         val fillColor = when {
             isActive -> Color.parseColor("#8800E676")
+            isMulti -> Color.parseColor("#732E1065")
             isSwipeEnd -> Color.parseColor("#660284C7")
             else -> Color.parseColor("#730B1425")
         }
@@ -620,12 +1119,11 @@ class AutoTapOverlayManager(
             setStroke(dp(if (isActive) 3f else 2f), strokeColor)
         }
         val tv = (view as? FrameLayout)?.getChildAt(0) as? TextView
-        val steps = AutomationBridge.activeProfile.value?.steps.orEmpty()
-        val step = steps.getOrNull(stepIndex)
         if (tv != null && step != null) {
             tv.text = when {
                 step.actionType.isSwipeAction && !isSwipeEnd -> "${stepIndex + 1}A"
                 step.actionType.isSwipeAction && isSwipeEnd -> "${stepIndex + 1}B"
+                step.actionType == ActionType.MULTI_TOUCH -> "${stepIndex + 1}M"
                 step.actionType == ActionType.LONG_PRESS -> "${stepIndex + 1}G"
                 else -> "${stepIndex + 1}"
             }
@@ -659,6 +1157,13 @@ class AutoTapOverlayManager(
                 ).apply { topMargin = dp(3f) }
                 container.addView(chip, lp)
             }
+        }
+        val isRecording = AutomationBridge.isRecording.value
+        val isActionSim = AutomationBridge.activeProfile.value?.profile?.mode == ProfileMode.ACTION_SIMULATION
+        container.visibility = if (isRecording || isCollapsed || isActionSim || container.childCount == 0) {
+            View.GONE
+        } else {
+            View.VISIBLE
         }
     }
 
@@ -739,9 +1244,13 @@ class AutoTapOverlayManager(
     ) {
         val current = AutomationBridge.activeProfile.value ?: return
         val updatedSteps = current.steps.mapIndexed { idx, step ->
-            if (idx != stepIndex) step
-            else if (isSwipeEnd) step.copy(endX = cx, endY = cy)
-            else step.copy(x = cx, y = cy)
+            if (idx != stepIndex) {
+                step
+            } else if (isSwipeEnd) {
+                step.copy(endX = cx.coerceAtLeast(1f), endY = cy.coerceAtLeast(1f), pathPoints = "")
+            } else {
+                step.shiftedTo(cx, cy)
+            }
         }
         AutomationBridge.setActiveProfile(
             current.copy(rawSteps = updatedSteps),
@@ -778,6 +1287,210 @@ class AutoTapOverlayManager(
                 showSaveToast(msg)
             }
         }
+    }
+
+    private fun showLoopSettingsPopup() {
+        dismissStepPopup()
+        dismissLoopPopup()
+        val active = AutomationBridge.activeProfile.value ?: return
+        val lang = AutomationBridge.language.value
+        val isEn = lang == AppLanguage.EN
+
+        var selectedMode = active.profile.repeatMode
+        var loopCount = active.profile.repeatCount.coerceAtLeast(1)
+        var durationSec = active.profile.durationSeconds.coerceAtLeast(5)
+
+        val (w, h) = screenDimensions()
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16f), dp(16f), dp(16f), dp(16f))
+            background = pillDrawable(
+                fillColor = Color.parseColor("#F2111827"),
+                strokeColor = Color.parseColor("#8038BDF8"),
+                strokeWidthPx = dp(1.5f),
+                cornerRadiusPx = dp(20f).toFloat(),
+            )
+        }
+
+        val title = TextView(context).apply {
+            text = if (isEn) "Repeat & Duration" else "Vòng lặp & Thời gian chạy"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        card.addView(title)
+
+        val valueLabel = TextView(context).apply {
+            setTextColor(Color.parseColor("#00E5FF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.MONOSPACE
+            setPadding(0, dp(10f), 0, dp(6f))
+        }
+
+        val adjustRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        val modeChips = mutableMapOf<RepeatMode, TextView>()
+
+        fun refreshLoopUi() {
+            modeChips.forEach { (mode, tv) ->
+                val selected = mode == selectedMode
+                tv.background = pillDrawable(
+                    fillColor = if (selected) Color.parseColor("#00E5FF") else Color.parseColor("#1E293B"),
+                    cornerRadiusPx = dp(10f).toFloat(),
+                )
+                tv.setTextColor(if (selected) Color.parseColor("#081018") else Color.WHITE)
+            }
+            when (selectedMode) {
+                RepeatMode.INFINITE -> {
+                    valueLabel.text = if (isEn) "Mode: Infinite loop (until paused)" else "Chế độ: Lặp vô hạn (đến khi dừng)"
+                    adjustRow.visibility = View.GONE
+                }
+                RepeatMode.COUNT -> {
+                    valueLabel.text = if (isEn) "Loop count: $loopCount cycles" else "Số vòng lặp: $loopCount vòng"
+                    adjustRow.visibility = View.VISIBLE
+                }
+                RepeatMode.DURATION_SECONDS -> {
+                    valueLabel.text = if (isEn) "Run duration: ${durationSec}s" else "Thời gian chạy: ${durationSec} giây"
+                    adjustRow.visibility = View.VISIBLE
+                }
+            }
+        }
+
+        val modeRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val modeOptions = listOf(
+            RepeatMode.INFINITE to (if (isEn) "∞" else "Vô hạn"),
+            RepeatMode.COUNT to (if (isEn) "Loops" else "Số vòng"),
+            RepeatMode.DURATION_SECONDS to (if (isEn) "Time" else "Thời gian"),
+        )
+        modeOptions.forEachIndexed { idx, (mode, label) ->
+            val chip = TextView(context).apply {
+                text = label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setPadding(dp(6f), dp(9f), dp(6f), dp(9f))
+                setOnClickListener {
+                    selectedMode = mode
+                    refreshLoopUi()
+                }
+            }
+            modeChips[mode] = chip
+            modeRow.addView(
+                chip,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < modeOptions.lastIndex) marginEnd = dp(4f)
+                },
+            )
+        }
+        card.addView(
+            modeRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(10f) },
+        )
+
+        card.addView(valueLabel)
+
+        listOf(-15 to "-15", -5 to "-5", 5 to "+5", 15 to "+15").forEachIndexed { idx, (delta, lbl) ->
+            val btn = TextView(context).apply {
+                text = lbl
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                gravity = Gravity.CENTER
+                setPadding(dp(6f), dp(8f), dp(6f), dp(8f))
+                background = pillDrawable(Color.parseColor("#1E293B"), cornerRadiusPx = dp(10f).toFloat())
+                setOnClickListener {
+                    if (selectedMode == RepeatMode.COUNT) {
+                        loopCount = (loopCount + delta).coerceIn(1, 10000)
+                    } else if (selectedMode == RepeatMode.DURATION_SECONDS) {
+                        durationSec = (durationSec + delta).coerceIn(5, 36000)
+                    }
+                    refreshLoopUi()
+                }
+            }
+            adjustRow.addView(
+                btn,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < 3) marginEnd = dp(4f)
+                },
+            )
+        }
+        card.addView(adjustRow)
+
+        refreshLoopUi()
+
+        val actionRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val cancelBtn = TextView(context).apply {
+            text = if (isEn) "Close" else "Đóng"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            gravity = Gravity.CENTER
+            setPadding(dp(10f), dp(10f), dp(10f), dp(10f))
+            background = pillDrawable(Color.parseColor("#1E293B"), cornerRadiusPx = dp(12f).toFloat())
+            setOnClickListener { dismissLoopPopup() }
+        }
+        val applyBtn = TextView(context).apply {
+            text = if (isEn) "Apply & Save" else "Áp dụng"
+            setTextColor(Color.parseColor("#081018"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(10f), dp(10f), dp(10f), dp(10f))
+            background = pillDrawable(Color.parseColor("#00E5FF"), cornerRadiusPx = dp(12f).toFloat())
+            setOnClickListener {
+                AutomationBridge.updateActiveProfileConfig(
+                    repeatMode = selectedMode,
+                    repeatCount = loopCount,
+                    durationSeconds = durationSec,
+                )
+                persistActiveProfile(showConfirmation = true)
+                dismissLoopPopup()
+            }
+        }
+        actionRow.addView(
+            cancelBtn,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6f)
+            },
+        )
+        actionRow.addView(
+            applyBtn,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        card.addView(
+            actionRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(12f) },
+        )
+
+        val popupW = dp(270f).coerceAtMost(w - dp(24f))
+        card.measure(
+            View.MeasureSpec.makeMeasureSpec(popupW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec((h - dp(32f)).coerceAtLeast(dp(200f)), View.MeasureSpec.AT_MOST),
+        )
+        val popupY = ((h - card.measuredHeight) / 2).coerceAtLeast(dp(16f))
+        val params = createOverlayParams(
+            width = popupW,
+            height = WindowManager.LayoutParams.WRAP_CONTENT,
+            x = (w - popupW) / 2,
+            y = popupY,
+        )
+        windowManager.addView(card, params)
+        loopPopupView = card
+    }
+
+    private fun dismissLoopPopup() {
+        loopPopupView?.let { safeRemoveView(it) }
+        loopPopupView = null
     }
 
     private fun showSaveToast(message: String) {
@@ -822,7 +1535,7 @@ class AutoTapOverlayManager(
         }
 
         saveToastJob = scope.launch {
-            delay(1800L)
+            delay(2000L)
             dismissSaveToast()
         }
     }
@@ -835,6 +1548,7 @@ class AutoTapOverlayManager(
     }
 
     private fun showStepPopup(stepIndex: Int) {
+        dismissLoopPopup()
         dismissStepPopup()
         val steps = AutomationBridge.activeProfile.value?.steps ?: return
         var step = steps.getOrNull(stepIndex) ?: return
@@ -878,56 +1592,133 @@ class AutoTapOverlayManager(
         val delayRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-        listOf(-100L to "-100", -25L to "-25", 25L to "+25", 100L to "+100").forEach { (delta, lbl) ->
+        listOf(-200L to "-200", -50L to "-50", 50L to "+50", 200L to "+200").forEachIndexed { idx, (delta, lbl) ->
             val btn = TextView(context).apply {
                 text = lbl
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 gravity = Gravity.CENTER
-                setPadding(dp(8f), dp(8f), dp(8f), dp(8f))
+                setPadding(dp(6f), dp(8f), dp(6f), dp(8f))
                 background = pillDrawable(Color.parseColor("#1E293B"), cornerRadiusPx = dp(10f).toFloat())
                 setOnClickListener {
                     val updated = (step.delayAfterMs + delta).coerceIn(30L, 60000L)
                     step = step.copy(delayAfterMs = updated)
-                    delayLabel.text = "$delayPrefix: ${updated} ms"
+                    delayLabel.text = "$delayPrefix: $updated ms"
                     applyEditedStep(stepIndex, step)
                 }
             }
             val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(4f)
+                if (idx < 3) marginEnd = dp(4f)
             }
             delayRow.addView(btn, lp)
         }
         card.addView(delayRow)
 
-        if (step.actionType == ActionType.TAP || step.actionType == ActionType.LONG_PRESS) {
-            val modeToggle = TextView(context).apply {
-                text = if (step.actionType == ActionType.TAP) {
-                    if (isEn) "Switch to Long Press (600ms)" else "Đổi sang Nhấn giữ (600ms)"
-                } else {
-                    if (isEn) "Switch to Quick Tap (50ms)" else "Đổi sang Chạm nhanh (50ms)"
-                }
+        var modeToggleBtn: TextView? = null
+
+        if (step.actionType.isCoordinateAction) {
+            val holdPrefix = when (step.actionType) {
+                ActionType.SWIPE -> if (isEn) "Swipe/drag time" else "Thời gian vuốt/kéo"
+                ActionType.MULTI_TOUCH -> if (isEn) "Multi-touch time" else "Thời gian đa ngón"
+                else -> if (isEn) "Press/hold time" else "Thời gian nhấn/giữ"
+            }
+            val holdLabel = TextView(context).apply {
+                text = "$holdPrefix: ${step.holdDurationMs} ms"
                 setTextColor(Color.parseColor("#38BDF8"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                gravity = Gravity.CENTER
-                setPadding(dp(10f), dp(10f), dp(10f), dp(10f))
-                background = pillDrawable(Color.parseColor("#162338"), cornerRadiusPx = dp(12f).toFloat())
-                setOnClickListener {
-                    step = if (step.actionType == ActionType.TAP) {
-                        step.copy(actionType = ActionType.LONG_PRESS, holdDurationMs = 600L)
-                    } else {
-                        step.copy(actionType = ActionType.TAP, holdDurationMs = 50L)
-                    }
-                    applyEditedStep(stepIndex, step)
-                    dismissStepPopup()
-                    refreshMarkers()
-                }
+                typeface = Typeface.MONOSPACE
+                setPadding(0, dp(10f), 0, dp(6f))
             }
-            val lp = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { topMargin = dp(10f) }
-            card.addView(modeToggle, lp)
+            card.addView(holdLabel)
+
+            val holdRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            listOf(-200L to "-200", -50L to "-50", 50L to "+50", 200L to "+200").forEachIndexed { idx, (delta, lbl) ->
+                val btn = TextView(context).apply {
+                    text = lbl
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(6f), dp(8f), dp(6f), dp(8f))
+                    background = pillDrawable(Color.parseColor("#1E293B"), cornerRadiusPx = dp(10f).toFloat())
+                    setOnClickListener {
+                        val minDur = when (step.actionType) {
+                            ActionType.TAP -> 20L
+                            ActionType.LONG_PRESS -> 100L
+                            ActionType.SWIPE -> 40L
+                            ActionType.MULTI_TOUCH -> 25L
+                            else -> 20L
+                        }
+                        val targetDur = (step.holdDurationMs + delta).coerceIn(minDur, 60000L)
+                        var updatedStep = step.withHoldDuration(targetDur)
+                        var typeChanged = false
+                        if (step.actionType == ActionType.TAP && updatedStep.holdDurationMs >= 380L) {
+                            updatedStep = updatedStep.copy(actionType = ActionType.LONG_PRESS)
+                            typeChanged = true
+                        } else if (step.actionType == ActionType.LONG_PRESS && updatedStep.holdDurationMs < 380L) {
+                            updatedStep = updatedStep.copy(actionType = ActionType.TAP)
+                            typeChanged = true
+                        }
+                        step = updatedStep
+                        holdLabel.text = "$holdPrefix: ${step.holdDurationMs} ms"
+                        modeToggleBtn?.text = if (step.actionType == ActionType.TAP) {
+                            if (isEn) "Switch to Long Press (600ms)" else "Đổi sang Nhấn giữ (600ms)"
+                        } else {
+                            if (isEn) "Switch to Quick Tap (50ms)" else "Đổi sang Chạm nhanh (50ms)"
+                        }
+                        applyEditedStep(stepIndex, step)
+                        if (typeChanged) {
+                            markerEntries
+                                .filter { it.stepIndex == stepIndex }
+                                .forEach { entry ->
+                                    styleMarkerView(
+                                        entry.view,
+                                        entry.stepIndex,
+                                        entry.isSwipeEnd,
+                                        AutomationBridge.isRunning.value && entry.stepIndex == AutomationBridge.activeStepIndex.value,
+                                    )
+                                }
+                        }
+                    }
+                }
+                val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx < 3) marginEnd = dp(4f)
+                }
+                holdRow.addView(btn, lp)
+            }
+            card.addView(holdRow)
+
+            if (step.actionType == ActionType.TAP || step.actionType == ActionType.LONG_PRESS) {
+                val modeToggle = TextView(context).apply {
+                    text = if (step.actionType == ActionType.TAP) {
+                        if (isEn) "Switch to Long Press (600ms)" else "Đổi sang Nhấn giữ (600ms)"
+                    } else {
+                        if (isEn) "Switch to Quick Tap (50ms)" else "Đổi sang Chạm nhanh (50ms)"
+                    }
+                    setTextColor(Color.parseColor("#38BDF8"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(10f), dp(10f), dp(10f), dp(10f))
+                    background = pillDrawable(Color.parseColor("#162338"), cornerRadiusPx = dp(12f).toFloat())
+                    setOnClickListener {
+                        step = if (step.actionType == ActionType.TAP) {
+                            step.copy(actionType = ActionType.LONG_PRESS, holdDurationMs = 600L)
+                        } else {
+                            step.copy(actionType = ActionType.TAP, holdDurationMs = 50L)
+                        }
+                        applyEditedStep(stepIndex, step)
+                        dismissStepPopup()
+                        refreshMarkers()
+                    }
+                }
+                modeToggleBtn = modeToggle
+                val lp = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(10f) }
+                card.addView(modeToggle, lp)
+            }
         }
 
         val actionRow = LinearLayout(context).apply {
@@ -979,14 +1770,32 @@ class AutoTapOverlayManager(
             ).apply { topMargin = dp(12f) },
         )
 
-        val params = createOverlayParams(
-            width = dp(260f),
-            height = WindowManager.LayoutParams.WRAP_CONTENT,
-            x = (w - dp(260f)) / 2,
-            y = (h / 3),
+        val popupW = dp(276f).coerceAtMost(w - dp(24f))
+        val maxPopupH = (h - dp(24f)).coerceAtLeast(dp(180f))
+        val scrollContainer = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
+            addView(
+                card,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        scrollContainer.measure(
+            View.MeasureSpec.makeMeasureSpec(popupW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(maxPopupH, View.MeasureSpec.AT_MOST),
         )
-        windowManager.addView(card, params)
-        stepPopupView = card
+        val measuredH = scrollContainer.measuredHeight.coerceAtMost(maxPopupH)
+        val popupY = ((h - measuredH) / 2).coerceAtLeast(dp(12f))
+        val params = createOverlayParams(
+            width = popupW,
+            height = measuredH,
+            x = (w - popupW) / 2,
+            y = popupY,
+        )
+        windowManager.addView(scrollContainer, params)
+        stepPopupView = scrollContainer
     }
 
     private fun applyEditedStep(stepIndex: Int, edited: AutomationStepEntity) {
@@ -1010,18 +1819,18 @@ class AutoTapOverlayManager(
 
     private fun safeRemoveView(view: View) {
         try {
-            if (view.isAttachedToWindow) {
-                windowManager.removeView(view)
-            }
+            windowManager.removeViewImmediate(view)
         } catch (_: Exception) {
+            try {
+                windowManager.removeView(view)
+            } catch (_: Exception) {
+            }
         }
     }
 
     private fun safeUpdateView(view: View, params: WindowManager.LayoutParams) {
         try {
-            if (view.isAttachedToWindow) {
-                windowManager.updateViewLayout(view, params)
-            }
+            windowManager.updateViewLayout(view, params)
         } catch (_: Exception) {
         }
     }
@@ -1090,6 +1899,8 @@ private class SwipeConnectorOverlayView(
         color = Color.parseColor("#CC38BDF8")
         strokeWidth = 3f * density
         style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
         pathEffect = DashPathEffect(floatArrayOf(10f * density, 6f * density), 0f)
     }
 
@@ -1100,23 +1911,91 @@ private class SwipeConnectorOverlayView(
         strokeCap = Paint.Cap.ROUND
     }
 
+    private val multiLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#CCC084FC")
+        strokeWidth = 3f * density
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        pathEffect = DashPathEffect(floatArrayOf(10f * density, 6f * density), 0f)
+    }
+
+    private val multiArrowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#FFE879F9")
+        strokeWidth = 3f * density
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+
+    private val reusablePath = Path()
+
+    fun hasSteps(): Boolean = swipes.isNotEmpty()
+
     fun updateSteps(steps: List<AutomationStepEntity>) {
-        swipes = steps.filter { it.actionType.isSwipeAction }
+        swipes = steps.filter { it.actionType.isSwipeAction || it.actionType == ActionType.MULTI_TOUCH }
         invalidate()
+    }
+
+    private fun drawArrowHead(
+        canvas: Canvas,
+        prevX: Float,
+        prevY: Float,
+        endX: Float,
+        endY: Float,
+        paint: Paint,
+    ) {
+        val angle = atan2((endY - prevY).toDouble(), (endX - prevX).toDouble())
+        val headLen = 14f * density
+        val x1 = endX - (headLen * cos(angle - Math.PI / 6)).toFloat()
+        val y1 = endY - (headLen * sin(angle - Math.PI / 6)).toFloat()
+        val x2 = endX - (headLen * cos(angle + Math.PI / 6)).toFloat()
+        val y2 = endY - (headLen * sin(angle + Math.PI / 6)).toFloat()
+        canvas.drawLine(endX, endY, x1, y1, paint)
+        canvas.drawLine(endX, endY, x2, y2, paint)
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         swipes.forEach { s ->
-            canvas.drawLine(s.x, s.y, s.endX, s.endY, linePaint)
-            val angle = atan2((s.endY - s.y).toDouble(), (s.endX - s.x).toDouble())
-            val headLen = 14f * density
-            val x1 = s.endX - (headLen * cos(angle - Math.PI / 6)).toFloat()
-            val y1 = s.endY - (headLen * sin(angle - Math.PI / 6)).toFloat()
-            val x2 = s.endX - (headLen * cos(angle + Math.PI / 6)).toFloat()
-            val y2 = s.endY - (headLen * sin(angle + Math.PI / 6)).toFloat()
-            canvas.drawLine(s.endX, s.endY, x1, y1, arrowPaint)
-            canvas.drawLine(s.endX, s.endY, x2, y2, arrowPaint)
+            if (s.actionType == ActionType.MULTI_TOUCH) {
+                s.decodeMultiStrokes().forEach { stroke ->
+                    val pts = stroke.points
+                    if (pts.size == 1) {
+                        canvas.drawCircle(pts[0].first, pts[0].second, 12f * density, multiArrowPaint)
+                    } else if (pts.size >= 2) {
+                        reusablePath.reset()
+                        reusablePath.moveTo(pts[0].first, pts[0].second)
+                        for (i in 1 until pts.size) {
+                            reusablePath.lineTo(pts[i].first, pts[i].second)
+                        }
+                        canvas.drawPath(reusablePath, multiLinePaint)
+                        val prev = pts[pts.lastIndex - 1]
+                        val end = pts.last()
+                        drawArrowHead(canvas, prev.first, prev.second, end.first, end.second, multiArrowPaint)
+                    }
+                }
+            } else {
+                val poly = s.decodePathPoints()
+                val prevX: Float
+                val prevY: Float
+                if (poly.size >= 2) {
+                    reusablePath.reset()
+                    reusablePath.moveTo(poly[0].first, poly[0].second)
+                    for (i in 1 until poly.size) {
+                        reusablePath.lineTo(poly[i].first, poly[i].second)
+                    }
+                    canvas.drawPath(reusablePath, linePaint)
+                    prevX = poly[poly.lastIndex - 1].first
+                    prevY = poly[poly.lastIndex - 1].second
+                } else {
+                    canvas.drawLine(s.x, s.y, s.endX, s.endY, linePaint)
+                    prevX = s.x
+                    prevY = s.y
+                }
+                val endX = poly.lastOrNull()?.first ?: s.endX
+                val endY = poly.lastOrNull()?.second ?: s.endY
+                drawArrowHead(canvas, prevX, prevY, endX, endY, arrowPaint)
+            }
         }
     }
 }

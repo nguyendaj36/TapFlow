@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.FiberManualRecord
 import androidx.compose.material.icons.rounded.Gesture
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.PlayCircle
@@ -66,6 +67,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
@@ -77,9 +79,11 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.example.data.ActionType
+import com.example.data.AppLanguage
 import com.example.data.AutomationProfileEntity
 import com.example.data.AutomationProfileWithSteps
 import com.example.data.AutomationStepEntity
+import com.example.data.ProfileMode
 import com.example.data.RepeatMode
 import com.example.ui.AppStrings
 import com.example.ui.theme.LocalTapFlowColors
@@ -99,8 +103,8 @@ fun ScriptEditorScreen(
 ) {
     val context = LocalContext.current
     val dm = context.resources.displayMetrics
-    val screenW = dm.widthPixels.toFloat().coerceAtLeast(720f)
-    val screenH = dm.heightPixels.toFloat().coerceAtLeast(1280f)
+    val screenW = dm.widthPixels.toFloat().coerceAtLeast(480f)
+    val screenH = dm.heightPixels.toFloat().coerceAtLeast(480f)
     val ext = LocalTapFlowColors.current
     val lang = strings.language
 
@@ -287,6 +291,63 @@ fun ScriptEditorScreen(
                     }
                 }
 
+                if (profile.mode == ProfileMode.ACTION_SIMULATION) {
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f)),
+                            shape = MaterialTheme.shapes.medium,
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.FiberManualRecord,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.tertiary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Text(
+                                        text = strings.simulationHintTitle,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                                Text(
+                                    text = strings.simulationHintDesc,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                if (isServiceConnected) {
+                                    Button(
+                                        onClick = { onLoadToOverlay(profile, steps) },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .testTag("editor_open_record_overlay_button"),
+                                        shape = MaterialTheme.shapes.small,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.FiberManualRecord,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(strings.btnRecordOnOverlay)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 item {
                     CoordinateMiniMapCard(
                         steps = steps,
@@ -298,7 +359,7 @@ fun ScriptEditorScreen(
                             val idx = selectedStepIndex
                             if (idx in steps.indices && steps[idx].actionType.isCoordinateAction) {
                                 steps = steps.mapIndexed { i, step ->
-                                    if (i == idx) step.copy(x = newX, y = newY) else step
+                                    if (i == idx) step.shiftedTo(newX, newY) else step
                                 }
                             }
                         },
@@ -341,6 +402,20 @@ fun ScriptEditorScreen(
                             steps = steps.mapIndexed { i, s ->
                                 if (i == index) {
                                     s.copy(delayAfterMs = (s.delayAfterMs + delta).coerceIn(30L, 60000L))
+                                } else s
+                            }
+                        },
+                        onAdjustDuration = { delta ->
+                            steps = steps.mapIndexed { i, s ->
+                                if (i == index) {
+                                    val updated = s.withHoldDuration(s.holdDurationMs + delta)
+                                    if (s.actionType == ActionType.TAP && updated.holdDurationMs >= 380L) {
+                                        updated.copy(actionType = ActionType.LONG_PRESS)
+                                    } else if (s.actionType == ActionType.LONG_PRESS && updated.holdDurationMs < 380L) {
+                                        updated.copy(actionType = ActionType.TAP)
+                                    } else {
+                                        updated
+                                    }
                                 } else s
                             }
                         },
@@ -550,10 +625,12 @@ private fun CoordinateMiniMapCard(
             horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            val mapRatio = (screenWidth / screenHeight).coerceIn(0.45f, 2.2f)
+            val mapWidth = if (mapRatio > 1.1f) 168.dp else 120.dp
             Box(
                 modifier = Modifier
-                    .width(120.dp)
-                    .aspectRatio(9f / 16f)
+                    .width(mapWidth)
+                    .aspectRatio(mapRatio)
                     .clip(RoundedCornerShape(12.dp))
                     .background(MaterialTheme.colorScheme.background)
                     .onSizeChanged { canvasSize = it }
@@ -586,16 +663,82 @@ private fun CoordinateMiniMapCard(
                             val isSel = idx == selectedIndex
                             val dotColor = if (isSel) activeGreen else primary
 
-                            if (step.actionType.isSwipeAction) {
+                            if (step.actionType == ActionType.MULTI_TOUCH) {
+                                step.decodeMultiStrokes().forEach { stroke ->
+                                    val pts = stroke.points
+                                    if (pts.size == 1) {
+                                        val px = (pts[0].first / screenWidth) * size.width
+                                        val py = (pts[0].second / screenHeight) * size.height
+                                        drawCircle(
+                                            color = dotColor,
+                                            radius = 6f,
+                                            center = Offset(px, py),
+                                            style = Stroke(width = 2.5f),
+                                        )
+                                    } else if (pts.size >= 2) {
+                                        val path = Path().apply {
+                                            moveTo(
+                                                (pts[0].first / screenWidth) * size.width,
+                                                (pts[0].second / screenHeight) * size.height,
+                                            )
+                                            for (k in 1 until pts.size) {
+                                                lineTo(
+                                                    (pts[k].first / screenWidth) * size.width,
+                                                    (pts[k].second / screenHeight) * size.height,
+                                                )
+                                            }
+                                        }
+                                        drawPath(
+                                            path = path,
+                                            color = dotColor,
+                                            style = Stroke(
+                                                width = 3f,
+                                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 5f)),
+                                            ),
+                                        )
+                                        drawCircle(
+                                            color = dotColor.copy(alpha = 0.55f),
+                                            radius = 6f,
+                                            center = Offset(
+                                                (pts.last().first / screenWidth) * size.width,
+                                                (pts.last().second / screenHeight) * size.height,
+                                            ),
+                                        )
+                                    }
+                                }
+                            } else if (step.actionType.isSwipeAction) {
+                                val poly = step.decodePathPoints()
                                 val ex = (step.endX / screenWidth) * size.width
                                 val ey = (step.endY / screenHeight) * size.height
-                                drawLine(
-                                    color = dotColor,
-                                    start = Offset(sx, sy),
-                                    end = Offset(ex, ey),
-                                    strokeWidth = 3f,
-                                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 5f)),
-                                )
+                                if (poly.size >= 2) {
+                                    val path = Path().apply {
+                                        val firstX = (poly[0].first / screenWidth) * size.width
+                                        val firstY = (poly[0].second / screenHeight) * size.height
+                                        moveTo(firstX, firstY)
+                                        for (k in 1 until poly.size) {
+                                            lineTo(
+                                                (poly[k].first / screenWidth) * size.width,
+                                                (poly[k].second / screenHeight) * size.height,
+                                            )
+                                        }
+                                    }
+                                    drawPath(
+                                        path = path,
+                                        color = dotColor,
+                                        style = Stroke(
+                                            width = 3f,
+                                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 5f)),
+                                        ),
+                                    )
+                                } else {
+                                    drawLine(
+                                        color = dotColor,
+                                        start = Offset(sx, sy),
+                                        end = Offset(ex, ey),
+                                        strokeWidth = 3f,
+                                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 5f)),
+                                    )
+                                }
                                 drawCircle(
                                     color = dotColor.copy(alpha = 0.5f),
                                     radius = 7f,
@@ -662,6 +805,7 @@ private fun StepEditorCard(
     onSelect: () -> Unit,
     onEditDetails: () -> Unit,
     onAdjustDelay: (Long) -> Unit,
+    onAdjustDuration: (Long) -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
     onDelete: () -> Unit,
@@ -712,8 +856,19 @@ private fun StepEditorCard(
                         fontWeight = FontWeight.SemiBold,
                     )
                     val subtitle = when {
-                        step.actionType.isSwipeAction ->
-                            "(${step.x.toInt()}, ${step.y.toInt()}) → (${step.endX.toInt()}, ${step.endY.toInt()}) • ${step.holdDurationMs}ms"
+                        step.actionType == ActionType.MULTI_TOUCH -> {
+                            val fingerCount = step.decodeMultiStrokes().size.coerceAtLeast(2)
+                            val fingerWord = if (lang == AppLanguage.EN) "fingers" else "ngón"
+                            "$fingerCount $fingerWord • ${step.holdDurationMs}ms"
+                        }
+                        step.actionType.isSwipeAction -> {
+                            val polyCount = step.decodePathPoints().size
+                            val ptsTag = if (polyCount >= 2) {
+                                val ptsWord = if (lang == AppLanguage.EN) "pts" else "điểm"
+                                " • $polyCount $ptsWord"
+                            } else ""
+                            "(${step.x.toInt()}, ${step.y.toInt()}) → (${step.endX.toInt()}, ${step.endY.toInt()})$ptsTag • ${step.holdDurationMs}ms"
+                        }
                         step.actionType.isCoordinateAction ->
                             "X=${step.x.toInt()}, Y=${step.y.toInt()} • ${strings.holdShortPrefix} ${step.holdDurationMs}ms"
                         else -> strings.systemKeySub
@@ -744,6 +899,32 @@ private fun StepEditorCard(
                     modifier = Modifier.minimumInteractiveComponentSize(),
                 ) {
                     Icon(Icons.Rounded.DeleteOutline, contentDescription = strings.deleteDesc, tint = ext.stopRed)
+                }
+            }
+
+            if (step.actionType.isCoordinateAction) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "${strings.actionDurationPrefix}: ${step.holdDurationMs} ms",
+                        style = MonoBadgeStyle,
+                        color = MaterialTheme.colorScheme.secondary,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(
+                            onClick = { onAdjustDuration(-50L) },
+                            modifier = Modifier.height(48.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp),
+                        ) { Text("-50ms") }
+                        OutlinedButton(
+                            onClick = { onAdjustDuration(50L) },
+                            modifier = Modifier.height(48.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp),
+                        ) { Text("+50ms") }
+                    }
                 }
             }
 
@@ -866,16 +1047,13 @@ private fun StepDetailEditDialog(
             Button(
                 onClick = {
                     val delayVal = (delayText.toLongOrNull() ?: step.delayAfterMs).coerceIn(30L, 60000L)
-                    val holdVal = (holdText.toLongOrNull() ?: step.holdDurationMs).coerceIn(30L, 5000L)
+                    val holdVal = (holdText.toLongOrNull() ?: step.holdDurationMs).coerceIn(20L, 60000L)
                     val xVal = (xText.toFloatOrNull() ?: step.x).coerceAtLeast(1f)
                     val yVal = (yText.toFloatOrNull() ?: step.y).coerceAtLeast(1f)
                     onApply(
-                        step.copy(
-                            delayAfterMs = delayVal,
-                            holdDurationMs = holdVal,
-                            x = xVal,
-                            y = yVal,
-                        )
+                        step.shiftedTo(xVal, yVal)
+                            .withHoldDuration(holdVal)
+                            .copy(delayAfterMs = delayVal)
                     )
                 },
             ) { Text(strings.btnApply) }

@@ -37,8 +37,8 @@ class AutomationRepository(
             repeatMode = RepeatMode.INFINITE,
             repeatCount = 50,
             durationSeconds = 60,
-            randomDelayMaxMs = 20,
-            randomOffsetPx = 4,
+            randomDelayMaxMs = if (mode == ProfileMode.ACTION_SIMULATION) 0 else 20,
+            randomOffsetPx = if (mode == ProfileMode.ACTION_SIMULATION) 0 else 4,
         )
         val initialSteps = when (mode) {
             ProfileMode.SINGLE_POINT -> listOf(
@@ -76,6 +76,8 @@ class AutomationRepository(
                     delayAfterMs = 450L,
                 ),
             )
+
+            ProfileMode.ACTION_SIMULATION -> emptyList()
         }
         return saveProfile(profile, initialSteps)
     }

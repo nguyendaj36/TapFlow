@@ -26,11 +26,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FiberManualRecord
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.LightMode
@@ -80,6 +82,7 @@ import com.example.ui.MainUiState
 import com.example.ui.theme.LocalTapFlowColors
 import com.example.ui.theme.MonoBadgeStyle
 import com.example.ui.theme.MonoMetricStyle
+import java.util.Locale
 
 @Composable
 fun DashboardScreen(
@@ -166,6 +169,14 @@ fun DashboardScreen(
                             .testTag("quick_multi_mode_card"),
                     )
                 }
+                Spacer(modifier = Modifier.height(10.dp))
+                QuickSimulationModeCard(
+                    title = strings.quickSimulationTitle,
+                    subtitle = strings.quickSimulationSub,
+                    accentColor = MaterialTheme.colorScheme.tertiary,
+                    onClick = { onLaunchQuickMode(ProfileMode.ACTION_SIMULATION) },
+                    modifier = Modifier.testTag("quick_simulation_mode_card"),
+                )
             }
 
             item {
@@ -622,6 +633,81 @@ private fun QuickModeCard(
 }
 
 @Composable
+private fun QuickSimulationModeCard(
+    title: String,
+    subtitle: String,
+    accentColor: androidx.compose.ui.graphics.Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val ext = LocalTapFlowColors.current
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium)
+            .clickable(onClick = onClick),
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.horizontalGradient(
+                        colors = listOf(
+                            accentColor.copy(alpha = 0.12f),
+                            MaterialTheme.colorScheme.surface,
+                        )
+                    )
+                )
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(accentColor.copy(alpha = 0.18f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.FiberManualRecord,
+                    contentDescription = title,
+                    tint = accentColor,
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = ext.cardBorder,
+            )
+        }
+    }
+}
+
+@Composable
 private fun ActiveScriptSummaryCard(
     uiState: MainUiState,
     strings: AppStrings,
@@ -703,6 +789,13 @@ private fun ActiveScriptSummaryCard(
             val repeatLabel = if (lang == AppLanguage.EN) "Repeat" else "Chế độ lặp"
             val cycleLabel = if (lang == AppLanguage.EN) "Cycle" else "Chu kỳ"
 
+            val cycleMs = active?.estimatedCycleMs ?: 0L
+            val cycleDisplay = if (cycleMs >= 1000L) {
+                String.format(Locale.US, "%.1fs", cycleMs / 1000.0)
+            } else {
+                "${cycleMs}ms"
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -719,7 +812,7 @@ private fun ActiveScriptSummaryCard(
                 )
                 MetricTile(
                     label = cycleLabel,
-                    value = "${active?.estimatedCycleMs ?: 0}ms",
+                    value = cycleDisplay,
                     modifier = Modifier.weight(1f),
                 )
             }
