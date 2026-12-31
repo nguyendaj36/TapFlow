@@ -142,6 +142,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun openAppInfoSettingsIntent(): Intent {
+        val packageName = getApplication<Application>().packageName
+        return Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null),
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
     fun selectProfile(profile: AutomationProfileWithSteps) {
         viewModelScope.launch {
             repository.setActiveProfileId(profile.profile.id)

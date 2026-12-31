@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FiberManualRecord
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.LightMode
@@ -89,6 +90,7 @@ fun DashboardScreen(
     uiState: MainUiState,
     strings: AppStrings,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenAppInfoSettings: () -> Unit,
     onToggleOverlay: () -> Unit,
     onToggleExecution: () -> Unit,
     onLaunchQuickMode: (ProfileMode) -> Unit,
@@ -132,6 +134,7 @@ fun DashboardScreen(
                     isOverlayVisible = uiState.isOverlayVisible,
                     isRunning = uiState.isRunning,
                     onOpenSettings = onOpenAccessibilitySettings,
+                    onOpenAppInfo = onOpenAppInfoSettings,
                     onToggleOverlay = onToggleOverlay,
                     onToggleExecution = onToggleExecution,
                 )
@@ -407,6 +410,7 @@ private fun ServiceStatusHeroCard(
     isOverlayVisible: Boolean,
     isRunning: Boolean,
     onOpenSettings: () -> Unit,
+    onOpenAppInfo: () -> Unit,
     onToggleOverlay: () -> Unit,
     onToggleExecution: () -> Unit,
 ) {
@@ -493,23 +497,72 @@ private fun ServiceStatusHeroCard(
                 }
 
                 if (!isConnected) {
-                    Button(
-                        onClick = onOpenSettings,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(50.dp)
-                            .testTag("open_accessibility_settings_button"),
-                        shape = MaterialTheme.shapes.medium,
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AccessibilityNew,
-                            contentDescription = null,
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = strings.btnEnableAccessibility,
-                            style = MaterialTheme.typography.labelLarge,
-                        )
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = onOpenSettings,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp)
+                                .testTag("open_accessibility_settings_button"),
+                            shape = MaterialTheme.shapes.medium,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AccessibilityNew,
+                                contentDescription = null,
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = strings.btnEnableAccessibility,
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
+
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                            shape = MaterialTheme.shapes.medium,
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Info,
+                                        contentDescription = null,
+                                        tint = ext.pauseAmber,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Text(
+                                        text = strings.restrictedSettingsHintTitle,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                                Text(
+                                    text = strings.restrictedSettingsHintBody,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                OutlinedButton(
+                                    onClick = onOpenAppInfo,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("open_app_info_button"),
+                                    shape = MaterialTheme.shapes.small,
+                                ) {
+                                    Text(
+                                        text = strings.btnOpenAppInfo,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
                     }
                 } else {
                     Row(

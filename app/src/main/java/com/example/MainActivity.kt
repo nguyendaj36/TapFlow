@@ -310,6 +310,13 @@ private fun TapFlowAppShell(
                                 onOpenAccessibilitySettings = {
                                     context.startActivity(viewModel.openAccessibilitySettingsIntent())
                                 },
+                                onOpenAppInfoSettings = {
+                                    try {
+                                        context.startActivity(viewModel.openAppInfoSettingsIntent())
+                                    } catch (_: Exception) {
+                                        context.startActivity(viewModel.openAccessibilitySettingsIntent())
+                                    }
+                                },
                                 onToggleOverlay = {
                                     viewModel.toggleOverlay(screenW, screenH)
                                 },
